@@ -22,14 +22,17 @@ pub fn watch_path(watcher: &mut dyn Watcher, path: &Path) -> Result<()> {
             path.display(),
             target.display()
         );
-        if let Some(target_parent) = target.parent()
-            && target_parent != parent
-            && target_parent.exists()
-            && let Err(err) = watcher.watch(target_parent, RecursiveMode::NonRecursive)
+        // Watch the target's parent directory, or its nearest existing ancestor
+        // when the target directory does not exist yet. As missing directories
+        // are created, `affects()` matches via `starts_with` and `rewatch_configs`
+        // advances the watch down to the target parent.
+        if let Some(watch_dir) = target.ancestors().skip(1).find(|dir| dir.exists())
+            && watch_dir != parent
+            && let Err(err) = watcher.watch(watch_dir, RecursiveMode::NonRecursive)
         {
             tracing::warn!(
                 "watching config symlink target dir '{}': {err}",
-                target_parent.display()
+                watch_dir.display()
             );
         }
     }

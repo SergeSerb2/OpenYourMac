@@ -356,13 +356,23 @@ pub fn symlink_target(path: &Path) -> Option<PathBuf> {
     } else {
         target
     };
-    if let Some(parent) = joined.parent()
-        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
-        && let Some(file_name) = joined.file_name()
-    {
-        return Some(canonical_parent.join(file_name));
+    let abs = std::path::absolute(&joined).unwrap_or(joined);
+    let mut missing = Vec::new();
+    let mut cursor = abs.as_path();
+    while let Some(name) = cursor.file_name() {
+        if let Ok(mut resolved) = std::fs::canonicalize(cursor) {
+            for part in missing.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        missing.push(name);
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
     }
-    std::path::absolute(&joined).ok().or(Some(joined))
+    Some(abs)
 }
 
 pub trait MacResult {

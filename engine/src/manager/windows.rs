@@ -52,8 +52,9 @@ const AX_WARN_COOLDOWN: Duration = Duration::from_secs(5);
 struct EnhancedUiState {
     count: usize,
     restore_pending: bool,
-    /// True after the app answered `kAXErrorAttributeUnsupported` (-25208) when
-    /// disabling `AXEnhancedUserInterface`, so we stop retrying forever.
+    /// True after the app answered `kAXErrorAttributeUnsupported` (-25205) or
+    /// `kAXErrorNotImplemented` (-25208) when mutating
+    /// `AXEnhancedUserInterface`, so we stop retrying forever.
     unsupported: bool,
     last_checked_false: Option<Instant>,
 }
@@ -85,7 +86,11 @@ impl Drop for EnhancedUiGuard {
                     kCFBooleanTrue.unwrap(),
                 )
             };
-            if status == accessibility_sys::kAXErrorAttributeUnsupported {
+            if matches!(
+                status,
+                accessibility_sys::kAXErrorAttributeUnsupported
+                    | accessibility_sys::kAXErrorNotImplemented
+            ) {
                 state.unsupported = true;
                 state.restore_pending = false;
                 return;
@@ -404,18 +409,42 @@ impl WindowOS {
                 return None;
             }
             let attr = CFString::from_static_str("AXEnhancedUserInterface");
-            if !app
-                .get_attribute::<CFBoolean>(&attr)
-                .is_ok_and(|v| CFBoolean::value(&v))
-            {
-                transition.last_checked_false = Some(Instant::now());
-                return None;
+            let mut value: *mut CFType = null_mut();
+            let read_status =
+                unsafe { AXUIElementCopyAttributeValue(app.as_ptr(), attr.as_ref(), &mut value) };
+            match read_status {
+                accessibility_sys::kAXErrorSuccess => {
+                    let Some(enabled) = NonNull::new(value)
+                        .map(|ptr| unsafe { CFRetained::<CFBoolean>::from_raw(ptr.cast()) })
+                    else {
+                        return None;
+                    };
+                    if !CFBoolean::value(&enabled) {
+                        transition.last_checked_false = Some(Instant::now());
+                        return None;
+                    }
+                }
+                accessibility_sys::kAXErrorAttributeUnsupported
+                | accessibility_sys::kAXErrorNotImplemented
+                | accessibility_sys::kAXErrorNoValue => {
+                    transition.last_checked_false = Some(Instant::now());
+                    return None;
+                }
+                _ => {
+                    // Transient AX failure (e.g. kAXErrorCannotComplete): do
+                    // not cache negative result so we retry once the app recovers.
+                    return None;
+                }
             }
             transition.last_checked_false = None;
             let status = unsafe {
                 AXUIElementSetAttributeValue(app.as_ptr(), attr.as_ref(), kCFBooleanFalse.unwrap())
             };
-            if status == accessibility_sys::kAXErrorAttributeUnsupported {
+            if matches!(
+                status,
+                accessibility_sys::kAXErrorAttributeUnsupported
+                    | accessibility_sys::kAXErrorNotImplemented
+            ) {
                 transition.unsupported = true;
                 debug!(
                     pid,
