@@ -53,6 +53,13 @@ fn floats_needed(
     config.is_changed() || event || retries.iter().any(|retry| Instant::now() >= retry.next)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FloatChange {
+    Focused,
+    Resized,
+    Title,
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -84,10 +91,9 @@ fn recheck_floats(
     let changed: Vec<_> = events
         .read()
         .filter_map(|event| match event {
-            WMEvent::WindowFocused { window_id } | WMEvent::WindowResized { window_id } => {
-                Some((*window_id, false))
-            }
-            WMEvent::WindowTitleChanged { window_id } => Some((*window_id, true)),
+            WMEvent::WindowFocused { window_id } => Some((*window_id, FloatChange::Focused)),
+            WMEvent::WindowResized { window_id } => Some((*window_id, FloatChange::Resized)),
+            WMEvent::WindowTitleChanged { window_id } => Some((*window_id, FloatChange::Title)),
             _ => None,
         })
         .collect();
@@ -132,24 +138,30 @@ fn recheck_floats(
             }
             continue;
         }
-        let event = changed.iter().find(|(id, _)| *id == window.id());
+        let has_title = changed
+            .iter()
+            .any(|(id, kind)| *id == window.id() && *kind == FloatChange::Title);
+        let has_resized = changed
+            .iter()
+            .any(|(id, kind)| *id == window.id() && *kind == FloatChange::Resized);
+        let has_focused = changed
+            .iter()
+            .any(|(id, kind)| *id == window.id() && *kind == FloatChange::Focused);
+        let has_event = has_title || has_resized || has_focused;
         let timer = retry.as_ref().is_some_and(|retry| now >= retry.next);
         if !config.is_changed()
-            && !event.is_some_and(|(_, title)| *title)
-            && !(config.float_recheck() && reason.automatic() && (timer || event.is_some()))
+            && !has_title
+            && !(config.float_recheck() && reason.automatic() && (timer || has_event))
         {
             continue;
         }
-        let is_title_event = event.is_some_and(|(_, title)| *title);
-        let is_non_title_event = event.is_some_and(|(_, title)| !*title);
         // Settled normal tiled windows (`DefaultTile` with post-open `FloatRecheck`
-        // finished) do not turn into AX dialogs on repeated focus/resize/title
-        // events. On title changes we still check explicit config rules below,
-        // so title-matched rules like Picture-in-Picture keep working immediately
-        // with zero AX dialog IPC.
+        // finished) do not turn into AX dialogs on repeated focus events. Keep
+        // checking explicit config rules on title changes (zero AX dialog IPC)
+        // and still allow `WindowResized` re-classification if a window shrinks.
         let settled_default_tile =
             *reason == FloatReason::DefaultTile && retry.is_none() && !config.is_changed();
-        if settled_default_tile && !timer && !is_title_event {
+        if settled_default_tile && !timer && !has_title && !has_resized {
             continue;
         }
         // E2 owns ignored-display state. Never re-tile a window there.
@@ -168,13 +180,9 @@ fn recheck_floats(
             window.confirm_fixed_size();
         }
         let properties = super::WindowProperties::new(app, window, &config);
-        // On a title-only change for an already-settled tiled window (or when no
-        // rule matched), skip the expensive AX dialog classification pass.
-        if settled_default_tile
-            && !timer
-            && !is_non_title_event
-            && properties.floating_rule().is_none()
-        {
+        // On a title-only change for an already-settled tiled window when no
+        // rule matched, skip the expensive AX dialog classification pass.
+        if settled_default_tile && !timer && !has_resized && properties.floating_rule().is_none() {
             continue;
         }
         let next = properties.classify_float(app, window, &config);

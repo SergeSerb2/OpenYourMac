@@ -402,6 +402,7 @@ final class EngineController: ObservableObject {
     private func transition(_ next: EngineState) {
         let changed = state != next
         state = next
+        if next == .starting { lastEngineResponseAt = .distantPast }
         if next == .running { startWatchdog() } else if next != .starting { stopWatchdog() }
         switch next {
         case .running, .failed: finishRestart(with: next)

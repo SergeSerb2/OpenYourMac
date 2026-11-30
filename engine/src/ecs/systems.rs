@@ -992,6 +992,7 @@ pub(super) fn window_resized_update_frame(
                         cmd.try_insert(ConstrainedSize {
                             requested: old_frame.size(),
                             actual: new_frame.size(),
+                            recorded_at: Instant::now(),
                         });
                     }
                 } else if constrained.is_some_and(|c| c.actual != new_frame.size())

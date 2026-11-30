@@ -161,7 +161,7 @@ fn wait_for_shutdown_kqueue(pipe_read: libc::c_int, parent: libc::pid_t) -> bool
 /// with zero idle wakeups and sends the same exit event as an ordinary quit.
 pub fn supervise(sender: Option<EventSender>) {
     let parent = unsafe { libc::getppid() };
-    let mut fds = [-1 as libc::c_int; 2];
+    let mut fds: [libc::c_int; 2] = [-1; 2];
     let pipe_ok = unsafe { libc::pipe(fds.as_mut_ptr()) } == 0;
     if pipe_ok {
         set_fd_nonblock_cloexec(fds[0]);
@@ -202,9 +202,11 @@ pub fn supervise(sender: Option<EventSender>) {
             }
             if pipe_ok {
                 SIGNAL_WAKE_FD.store(-1, Ordering::Release);
+                // Only close the read end; leaving `fds[1]` open until process
+                // exit prevents an in-flight signal handler from racing a
+                // `write` against a recycled file descriptor.
                 unsafe {
                     libc::close(fds[0]);
-                    libc::close(fds[1]);
                 }
             }
             if handing_over() && sender.is_some() {

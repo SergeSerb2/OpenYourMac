@@ -2,7 +2,7 @@
 //! atomic replacement files and symlink targets, with zero idle polling.
 use std::path::{Path, PathBuf, absolute};
 
-use notify::{Event, EventHandler, EventKind, RecursiveMode, Watcher};
+use notify::{Event, EventHandler, EventKind, RecursiveMode, Watcher, event::ModifyKind};
 
 use crate::errors::{Error, Result};
 
@@ -18,7 +18,7 @@ fn resolved_target(path: &Path) -> Option<PathBuf> {
         .or_else(|| absolute(&joined).ok())
 }
 
-pub fn setup(path: &Path, handler: impl EventHandler) -> Result<Box<dyn Watcher>> {
+pub fn watch_path(watcher: &mut dyn Watcher, path: &Path) -> Result<()> {
     let path = absolute(path)?;
     let parent = path
         .parent()
@@ -27,7 +27,6 @@ pub fn setup(path: &Path, handler: impl EventHandler) -> Result<Box<dyn Watcher>
     // renames, direct edits, creation/removal, and symlink retargeting without
     // waking up every second to hash the directory. Keep watching when the file
     // disappears; never unwatch on Remove.
-    let mut watcher = notify::recommended_watcher(handler)?;
     watcher.watch(parent, RecursiveMode::NonRecursive)?;
     if let Some(target) = resolved_target(&path) {
         tracing::debug!(
@@ -46,13 +45,24 @@ pub fn setup(path: &Path, handler: impl EventHandler) -> Result<Box<dyn Watcher>
             );
         }
     }
+    Ok(())
+}
+
+pub fn setup(path: &Path, handler: impl EventHandler) -> Result<Box<dyn Watcher>> {
+    let mut watcher = notify::recommended_watcher(handler)?;
+    watch_path(&mut watcher, path)?;
     Ok(Box::new(watcher))
 }
 
 pub fn affects(event: &Event, path: &Path) -> bool {
     if !matches!(
         event.kind,
-        EventKind::Any | EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_)
+        EventKind::Any
+            | EventKind::Create(_)
+            | EventKind::Remove(_)
+            | EventKind::Modify(
+                ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Name(_) | ModifyKind::Other
+            )
     ) {
         return false;
     }

@@ -1258,7 +1258,10 @@ pub(super) fn layout_strip_changed(
             }
             if bounds.0 != frame.size() {
                 let suppressed = if let Ok(constraint) = constrained.get(entity) {
-                    if constraint.requested == frame.size() && bounds.0 == constraint.actual {
+                    if constraint.is_fresh()
+                        && constraint.requested == frame.size()
+                        && bounds.0 == constraint.actual
+                    {
                         true
                     } else {
                         if let Ok(mut cmd) = commands.get_entity(entity) {

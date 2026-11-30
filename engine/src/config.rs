@@ -306,19 +306,6 @@ impl Config {
             })
     }
 
-    /// Finds window properties for a given `title` and `bundle_id`.
-    /// Returns matching rules in ascending rule-name order. The first supplied
-    /// property wins, so name specific rules before general fallback rules.
-    /// A rule matches when its bundle ID (if any) and title regex match.
-    ///
-    /// # Arguments
-    ///
-    /// * `title` - The title of the window to match.
-    /// * `bundle_id` - The bundle identifier of the application owning the window.
-    ///
-    /// # Returns
-    ///
-    /// A `Vec<WindowParams>` containing all matching window rules.
     pub fn has_window_rules(&self) -> bool {
         self.inner()
             .windows
@@ -334,6 +321,19 @@ impl Config {
         })
     }
 
+    /// Finds window properties for a given `title` and `bundle_id`.
+    /// Returns matching rules in ascending rule-name order. The first supplied
+    /// property wins, so name specific rules before general fallback rules.
+    /// A rule matches when its bundle ID (if any) and title regex match.
+    ///
+    /// # Arguments
+    ///
+    /// * `title` - The title of the window to match.
+    /// * `bundle_id` - The bundle identifier of the application owning the window.
+    ///
+    /// # Returns
+    ///
+    /// A `Vec<WindowParams>` containing all matching window rules.
     pub fn find_window_properties(&self, title: &str, bundle_id: &str) -> Vec<WindowParams> {
         self.inner()
             .windows

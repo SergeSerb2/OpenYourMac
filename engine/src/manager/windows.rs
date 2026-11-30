@@ -45,6 +45,7 @@ const ENHANCED_UI_RECHECK_TTL: Duration = Duration::from_secs(30);
 /// Cooldown before retrying an identical failing AX position/size write, and
 /// minimum interval between repeated warning logs for the same window.
 const AX_RETRY_COOLDOWN: Duration = Duration::from_millis(250);
+const AX_INVALID_COOLDOWN: Duration = Duration::from_secs(2);
 const AX_WARN_COOLDOWN: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -235,9 +236,10 @@ pub struct WindowOS {
     /// `kAXTitleChangedNotification`. Missing that notification is the one
     /// way this can go stale.
     title: RwLock<Option<String>>,
-    /// Set after AX reports `kAXErrorInvalidUIElement` (-25202), preventing
-    /// repeated failed IPC against a torn-down element until it is reaped.
-    invalid_element: bool,
+    /// Backoff deadline after AX reports `kAXErrorInvalidUIElement` (-25202),
+    /// suppressing tight IPC loops against a torn-down or transiently invalid
+    /// element without permanently disabling a window that recovers.
+    invalid_until: Option<Instant>,
     last_failed_pos: Option<(Origin, Instant)>,
     last_failed_size: Option<(Size, Instant)>,
     last_warn_pos: Option<Instant>,
@@ -308,7 +310,7 @@ impl WindowOS {
             pid: OnceLock::new(),
             app_reference: OnceLock::new(),
             title: RwLock::new(None),
-            invalid_element: false,
+            invalid_until: None,
             last_failed_pos: None,
             last_failed_size: None,
             last_warn_pos: None,
@@ -603,7 +605,11 @@ impl WindowApi for WindowOS {
 
     #[instrument(level = Level::TRACE)]
     fn reposition(&mut self, origin: Origin) {
-        if self.frame.min == origin || self.invalid_element {
+        if self.frame.min == origin
+            || self
+                .invalid_until
+                .is_some_and(|until| Instant::now() < until)
+        {
             trace!("already in position or element invalid.");
             return;
         }
@@ -618,7 +624,7 @@ impl WindowApi for WindowOS {
             let now = Instant::now();
             self.last_failed_pos = Some((origin, now));
             if status == accessibility_sys::kAXErrorInvalidUIElement {
-                self.invalid_element = true;
+                self.invalid_until = Some(now + AX_INVALID_COOLDOWN);
                 debug!(
                     window = self.id,
                     "window AX element invalid during reposition: {err}"
@@ -631,13 +637,18 @@ impl WindowApi for WindowOS {
                 warn!(window = self.id, "error setting AX position: {err}");
             }
         } else {
+            self.invalid_until = None;
             self.last_failed_pos = None;
         }
     }
 
     #[instrument(level = Level::TRACE)]
     fn resize(&mut self, size: Size) {
-        if self.frame.size() == size || self.invalid_element {
+        if self.frame.size() == size
+            || self
+                .invalid_until
+                .is_some_and(|until| Instant::now() < until)
+        {
             trace!("already correct size or element invalid.");
             return;
         }
@@ -654,7 +665,7 @@ impl WindowApi for WindowOS {
             let now = Instant::now();
             self.last_failed_size = Some((size, now));
             if status == accessibility_sys::kAXErrorInvalidUIElement {
-                self.invalid_element = true;
+                self.invalid_until = Some(now + AX_INVALID_COOLDOWN);
                 debug!(
                     window = self.id,
                     "window AX element invalid during resize: {err}"
@@ -668,6 +679,7 @@ impl WindowApi for WindowOS {
             }
             return;
         }
+        self.invalid_until = None;
         self.last_failed_size = None;
 
         // `resize_staging_origin` can only trigger when widening a window past
@@ -779,6 +791,7 @@ impl WindowApi for WindowOS {
         self.frame.min.y -= self.vertical_padding;
         self.frame.max.x += self.horizontal_padding;
         self.frame.max.y += self.vertical_padding;
+        self.invalid_until = None;
 
         Ok(self.frame)
     }

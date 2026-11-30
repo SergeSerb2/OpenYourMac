@@ -40,6 +40,10 @@ impl Visibility {
         self.last_activity
             .is_some_and(|last| last.elapsed() < Duration::from_millis(1100))
     }
+
+    pub(super) fn occlusion_pending(&self) -> bool {
+        self.occlusion_dirty && minimap::has_hits()
+    }
 }
 struct MapDrag {
     strip: Entity,

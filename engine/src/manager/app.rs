@@ -40,6 +40,10 @@ static FOCUSED_WINDOW_HINT: AtomicI32 = AtomicI32::new(0);
 /// from background apps is dropped before making any cross-process AX IPC.
 static FRONTMOST_PID_HINT: AtomicI32 = AtomicI32::new(0);
 
+unsafe extern "C" {
+    fn CFEqual(cf1: *const c_void, cf2: *const c_void) -> u8;
+}
+
 pub(crate) fn set_focused_window_hint(window_id: Option<WinID>) {
     FOCUSED_WINDOW_HINT.store(window_id.unwrap_or(0), Ordering::Relaxed);
 }
@@ -517,9 +521,13 @@ impl WindowResolver {
                         batch.push(next);
                     }
 
-                    // Coalesce bursty notifications (`FocusedUIElement`, `Moved`,
-                    // `Resized`) from the same app, keeping only the latest item
-                    // in the queued batch before making any cross-process AX IPC.
+                    // Coalesce bursty notifications in the queued batch before
+                    // making any cross-process AX IPC:
+                    // - `FocusedUIElement`: per app (`pid`), superseded by a later
+                    //   `FocusedUIElement` or `FocusedWindow` from the same app.
+                    // - `Moved` / `Resized`: strictly per AX element (`CFEqual`),
+                    //   so multi-window updates for the same app never drop sibling
+                    //   windows' notifications.
                     for idx in 0..batch.len() {
                         let pending = &batch[idx];
                         if pending.kind == WindowNotification::FocusedUIElement {
@@ -530,10 +538,26 @@ impl WindowResolver {
                         }
                         if pending.kind.is_coalescible()
                             && batch[idx + 1..].iter().any(|later| {
-                                later.pid == pending.pid
-                                    && (later.kind == pending.kind
-                                        || (pending.kind == WindowNotification::FocusedUIElement
-                                            && later.kind == WindowNotification::FocusedWindow))
+                                if later.pid != pending.pid {
+                                    return false;
+                                }
+                                match pending.kind {
+                                    WindowNotification::FocusedUIElement => matches!(
+                                        later.kind,
+                                        WindowNotification::FocusedUIElement
+                                            | WindowNotification::FocusedWindow
+                                    ),
+                                    WindowNotification::Moved | WindowNotification::Resized => {
+                                        later.kind == pending.kind
+                                            && unsafe {
+                                                CFEqual(
+                                                    pending.element.as_ptr::<c_void>().cast_const(),
+                                                    later.element.as_ptr::<c_void>().cast_const(),
+                                                ) != 0
+                                            }
+                                    }
+                                    _ => false,
+                                }
                             })
                         {
                             continue;

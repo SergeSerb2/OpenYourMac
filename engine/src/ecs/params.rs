@@ -210,6 +210,8 @@ pub struct FrameActivity<'w, 's> {
     timeouts: Query<'w, 's, (), With<super::Timeout>>,
     verifying_pos: Query<'w, 's, (), With<super::VerifyWindowPosition>>,
     float_rechecks: Query<'w, 's, (), With<super::floating::FloatRecheck>>,
+    fresh: Query<'w, 's, (), With<super::FreshMarker>>,
+    pending_config: Option<Res<'w, super::PendingConfigWatch>>,
     focused: Query<'w, 's, (), With<FocusedMarker>>,
     active_strip: Query<'w, 's, &'static LayoutStrip, With<ActiveWorkspaceMarker>>,
 }
@@ -236,8 +238,14 @@ impl FrameActivity<'_, '_> {
         !self.timeouts.is_empty()
             || !self.verifying_pos.is_empty()
             || !self.float_rechecks.is_empty()
+            || !self.fresh.is_empty()
+            || self.pending_config.is_some()
+            || self
+                .visuals
+                .as_ref()
+                .is_some_and(|visuals| visuals.occlusion_pending())
             || crate::minimap::has_input()
-            || (self.focused.is_empty() && self.active_strip.iter().any(|strip| !strip.is_empty()))
+            || (self.focused.is_empty() && self.active_strip.iter().any(|strip| strip.len() > 0))
     }
 }
 

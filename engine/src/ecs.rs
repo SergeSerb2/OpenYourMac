@@ -273,11 +273,20 @@ pub struct ResizeMarker(pub Size);
 /// Records a size the layout requested that macOS or the application snapped or
 /// clamped to `actual`. Prevents `layout_strip_changed` from endlessly
 /// re-requesting the rejected `requested` size in a ping-pong loop until the
-/// layout genuinely asks for a different size.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+/// layout genuinely asks for a different size or the entry expires.
+#[derive(Component, Clone, Copy, Debug)]
 pub(crate) struct ConstrainedSize {
     pub requested: Size,
     pub actual: Size,
+    pub recorded_at: std::time::Instant,
+}
+
+impl ConstrainedSize {
+    pub(crate) const TTL: Duration = Duration::from_secs(10);
+
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.recorded_at.elapsed() < Self::TTL
+    }
 }
 
 /// Records the most recent size committed to macOS by `commit_window_size`, so
@@ -665,7 +674,7 @@ pub(crate) fn rewatch_configs(
         if other == changed {
             continue;
         }
-        if let Err(err) = watcher.watch(&other, notify::RecursiveMode::NonRecursive) {
+        if let Err(err) = crate::config::watch::watch_path(watcher.as_mut(), &other) {
             warn!("re-watching config '{}': {err}", other.display());
         }
     }

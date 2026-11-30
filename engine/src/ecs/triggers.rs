@@ -8,7 +8,7 @@ use bevy::ecs::query::{Added, Has, With, Without};
 use bevy::ecs::system::{Commands, ParamSet, Populated, Query, Res, ResMut, Single};
 use bevy::math::IRect;
 use std::cmp::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{Level, debug, error, info, instrument, trace, warn};
 
 use super::{
@@ -122,6 +122,7 @@ pub(super) fn front_switched_trigger(
         let Event::ApplicationFrontSwitched { psn } = event else {
             continue;
         };
+        crate::manager::app::set_focused_window_hint(None);
 
         let Some((BProcess(process), children)) =
             processes.iter().find(|process| &process.0.psn() == psn)
@@ -144,7 +145,6 @@ pub(super) fn front_switched_trigger(
 
         debug!("front switching process: {}", process.name());
         crate::manager::app::set_frontmost_pid_hint(Some(process.pid()));
-        crate::manager::app::set_focused_window_hint(None);
 
         if let Ok(focused_id) = app.focused_window_id().inspect_err(|err| {
             warn!("can not get current focus: {err}");
@@ -705,7 +705,11 @@ pub(super) fn window_unmanaged_trigger(
         let h = round_px(f64::from(display_bounds.height()) * rh);
         ctx.commands.reposition_entity(entity, Origin::new(x, y));
         ctx.commands.resize_entity(entity, Size::new(w, h));
-    } else if initializing.is_none() && !properties.floating() {
+    } else if initializing.is_none()
+        && !properties
+            .classify_float(app, window, &ctx.config)
+            .floating()
+    {
         let max_width = display_bounds.width() * UNMANAGED_MAX_SCREEN_RATIO_NUM
             / UNMANAGED_MAX_SCREEN_RATIO_DEN;
         let max_height = display_bounds.height() * UNMANAGED_MAX_SCREEN_RATIO_NUM
@@ -1216,7 +1220,7 @@ pub(super) fn apply_window_defaults(
         let initializing = initializing.is_some();
 
         // Do not add padding to floating windows.
-        if properties.floating() && !restored {
+        if !restored && properties.classify_float(app, window, &config).floating() {
             // Skip grid_ratios during init: we don't know this window's display.
             if !initializing && let Some((rx, ry, rw, rh)) = properties.grid_ratios() {
                 let bounds = active_display.actual_bounds(&config);
@@ -1438,6 +1442,8 @@ pub(super) fn refresh_configuration_trigger(
     windows: Windows,
     mut displays: Query<&mut Display>,
     applications: Query<&Application>,
+    window_manager: Option<Res<WindowManager>>,
+    mut watcher: Option<bevy::ecs::system::NonSendMut<Box<dyn notify::Watcher>>>,
 ) {
     for event in messages.read() {
         let Event::ConfigRefresh(event) = event else {
@@ -1449,6 +1455,15 @@ pub(super) fn refresh_configuration_trigger(
         };
         if !crate::config::watch::affects(event, path) {
             continue;
+        }
+        // If the config path is a symlink that may have been retargeted to a
+        // different directory, refresh the directory watches around it.
+        if crate::util::symlink_target(path).is_some()
+            && let (Some(window_manager), Some(watcher)) =
+                (window_manager.as_deref(), watcher.as_mut())
+            && let Some(new_watcher) = super::rewatch_configs(window_manager, path)
+        {
+            **watcher = new_watcher;
         }
         info!("Reloading configuration file; {}", path.display());
         // Rejected edits must not release policies tied to config changes.
@@ -1534,6 +1549,7 @@ pub(super) fn window_resize_verifier(
             entity_commands.try_insert(super::ConstrainedSize {
                 requested: expected_size,
                 actual: actual_size,
+                recorded_at: Instant::now(),
             });
         }
         bounds.0 = actual_size;
