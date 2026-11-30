@@ -414,11 +414,8 @@ impl WindowOS {
                 unsafe { AXUIElementCopyAttributeValue(app.as_ptr(), attr.as_ref(), &mut value) };
             match read_status {
                 accessibility_sys::kAXErrorSuccess => {
-                    let Some(enabled) = NonNull::new(value)
-                        .map(|ptr| unsafe { CFRetained::<CFBoolean>::from_raw(ptr.cast()) })
-                    else {
-                        return None;
-                    };
+                    let enabled = NonNull::new(value)
+                        .map(|ptr| unsafe { CFRetained::<CFBoolean>::from_raw(ptr.cast()) })?;
                     if !CFBoolean::value(&enabled) {
                         transition.last_checked_false = Some(Instant::now());
                         return None;
