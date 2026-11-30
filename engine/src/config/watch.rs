@@ -1,22 +1,10 @@
 //! Watch pathnames with native OS file events (`FSEvents` on macOS), including
 //! atomic replacement files and symlink targets, with zero idle polling.
-use std::path::{Path, PathBuf, absolute};
+use std::path::{Path, absolute};
 
 use notify::{Event, EventHandler, EventKind, RecursiveMode, Watcher, event::ModifyKind};
 
 use crate::errors::{Error, Result};
-
-fn resolved_target(path: &Path) -> Option<PathBuf> {
-    let target = crate::util::symlink_target(path)?;
-    let joined = if target.is_absolute() {
-        target
-    } else {
-        path.parent()?.join(target)
-    };
-    std::fs::canonicalize(&joined)
-        .ok()
-        .or_else(|| absolute(&joined).ok())
-}
 
 pub fn watch_path(watcher: &mut dyn Watcher, path: &Path) -> Result<()> {
     let path = absolute(path)?;
@@ -28,7 +16,7 @@ pub fn watch_path(watcher: &mut dyn Watcher, path: &Path) -> Result<()> {
     // waking up every second to hash the directory. Keep watching when the file
     // disappears; never unwatch on Remove.
     watcher.watch(parent, RecursiveMode::NonRecursive)?;
-    if let Some(target) = resolved_target(&path) {
+    if let Some(target) = crate::util::symlink_target(&path) {
         tracing::debug!(
             "watching config symlink {} -> {}",
             path.display(),
@@ -69,7 +57,9 @@ pub fn affects(event: &Event, path: &Path) -> bool {
     let Ok(path) = absolute(path) else {
         return false;
     };
-    let canonical = std::fs::canonicalize(&path).ok();
+    let canonical = std::fs::canonicalize(&path)
+        .ok()
+        .or_else(|| crate::util::symlink_target(&path));
     event.paths.iter().any(|changed| {
         let Ok(changed) = absolute(changed) else {
             return false;
