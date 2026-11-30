@@ -911,6 +911,7 @@ pub(crate) fn pump_events(
 }
 
 #[instrument(level = Level::TRACE, skip_all)]
+#[allow(clippy::too_many_lines)]
 pub(super) fn window_resized_update_frame(
     mut messages: MessageReader<Event>,
     mut windows: ResizableWindows,
@@ -1348,19 +1349,23 @@ pub(super) fn verify_window_position(
     }
 }
 
+type ResizedWindows<'w, 's> = Populated<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut Window,
+        &'static Bounds,
+        &'static mut WidthRatio,
+        Has<ResizeMarker>,
+    ),
+    Changed<Bounds>,
+>;
+
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_size(
     active_display: ActiveDisplay,
-    mut resized_windows: Populated<
-        (
-            Entity,
-            &mut Window,
-            &Bounds,
-            &mut WidthRatio,
-            Has<ResizeMarker>,
-        ),
-        Changed<Bounds>,
-    >,
+    mut resized_windows: ResizedWindows,
     mut commands: Commands,
 ) {
     let display_bounds = active_display.bounds();
@@ -1596,7 +1601,7 @@ fn app_shows_window(ax_window_ids: &[WinID], on_screen: &[WinID], window_id: Win
 /// only when they share a column, which is what this is repairing, and
 /// [`app_shows_window`] is what tells a background tab from a window the user
 /// can see.
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
 pub(crate) fn regroup_stray_native_tabs(
     windows: SettledWindows,
     apps: Query<&Application>,

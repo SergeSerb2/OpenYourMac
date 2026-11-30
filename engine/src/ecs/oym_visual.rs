@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 pub struct StripIndicatorRequest;
 
 #[derive(Default, Resource)]
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct Visibility {
     last_activity: Option<Instant>,
     dirty: bool,
@@ -802,7 +803,7 @@ fn update_visuals(
     panels.hide_from(panel_index);
     visibility.has_aux_panels = panel_index > 1;
     visibility.has_tab_titles = style.titles && has_tab_candidates && panel_index > 1;
-    visibility.panels_hidden = !(showing && !columns.is_empty()) && panel_index <= 1;
+    visibility.panels_hidden = (!showing || columns.is_empty()) && panel_index <= 1;
     minimap::set_hits(hits);
 }
 

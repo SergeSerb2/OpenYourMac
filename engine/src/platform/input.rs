@@ -388,6 +388,7 @@ impl InputHandler {
     /// # Returns
     ///
     /// `true` if the event should be intercepted (not passed further), `false` otherwise.
+    #[allow(clippy::too_many_lines)]
     fn input_handler(&mut self, event_type: CGEventType, event: &CGEvent) -> bool {
         // Re-arm before any early return can swallow it. This is the only
         // notice macOS gives that it switched the tap off, and dropping it

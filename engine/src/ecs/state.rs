@@ -573,7 +573,7 @@ impl QueryStateParams<'_, '_> {
 impl QueryStateParams<'_, '_> {
     /// Fast path for `query active`: reads only the active display, active
     /// strip, and focused window without walking every workspace or calling
-    /// SkyLight for unfocused windows.
+    /// `SkyLight` for unfocused windows.
     pub fn extract_active(&self) -> crate::errors::Result<PaneruActiveState> {
         let active_display = self
             .displays

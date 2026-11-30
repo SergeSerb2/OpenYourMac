@@ -1,4 +1,4 @@
-//! Watch pathnames with native OS file events (FSEvents on macOS), including
+//! Watch pathnames with native OS file events (`FSEvents` on macOS), including
 //! atomic replacement files and symlink targets, with zero idle polling.
 use std::path::{Path, PathBuf, absolute};
 
