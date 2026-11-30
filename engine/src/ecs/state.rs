@@ -571,6 +571,58 @@ impl QueryStateParams<'_, '_> {
 /// windows, this keeps the strip's column structure — needed for `ws:swap`,
 /// `ws:east`, `ws:stack` and friends to know what is beside what.
 impl QueryStateParams<'_, '_> {
+    /// Fast path for `query active`: reads only the active display, active
+    /// strip, and focused window without walking every workspace or calling
+    /// SkyLight for unfocused windows.
+    pub fn extract_active(&self) -> crate::errors::Result<PaneruActiveState> {
+        let active_display = self
+            .displays
+            .iter()
+            .find_map(|(display, entity, active)| active.then_some((display.id(), entity)));
+        let mut active = PaneruActiveState {
+            display_id: active_display.map(|(display_id, _)| display_id),
+            ..PaneruActiveState::default()
+        };
+
+        let Some((child, strip, _, _)) = self
+            .workspaces
+            .iter()
+            .find(|(_, _, active_workspace, _)| *active_workspace)
+        else {
+            return Ok(active);
+        };
+        let Some(number) = virtual_workspace_number(strip.virtual_index) else {
+            return Ok(active);
+        };
+
+        active.native_workspace_id = Some(strip.id());
+        active.virtual_workspace_number = Some(number);
+        if let Some((display_id, display_entity)) = active_display
+            && child.parent() == display_entity
+        {
+            active.display_id = Some(display_id);
+        }
+
+        if let Some((window, entity)) = self.windows.focused()
+            && let Some((_, app_entity, unmanaged)) = self.windows.get_with_parent(entity)
+        {
+            let on_active_row = strip.contains(entity)
+                || (matches!(unmanaged, Some(Unmanaged::Floating))
+                    && self
+                        .window_manager
+                        .windows_in_workspace(strip.id())?
+                        .contains(&window.id()));
+            if on_active_row && let Ok(app) = self.apps.get(app_entity) {
+                active.focused_window_id = Some(window.id());
+                active.focused_bundle_id = Some(app.bundle_id().unwrap_or_default());
+                active.focused_app_name = Some(app.name().to_string());
+                active.focused_window_title = Some(window.title().unwrap_or_default());
+            }
+        }
+
+        Ok(active)
+    }
+
     pub fn extract_window_set(&self) -> crate::errors::Result<WindowSet> {
         use crate::types::windowset::{ColumnSet, DisplaySet, WorkspaceSet};
 
@@ -696,8 +748,7 @@ impl QueryStateParams<'_, '_> {
         focused: Option<Entity>,
         sliver_width: i32,
     ) -> Option<crate::types::windowset::WindowRec> {
-        let (window, _, unmanaged) = self.windows.get_managed(entity)?;
-        let (_, _, app_entity) = self.windows.find_parent(window.id())?;
+        let (window, app_entity, unmanaged) = self.windows.get_with_parent(entity)?;
         let app = self.apps.get(app_entity).ok()?;
         let frame = self.windows.frame(entity);
         // Minimized and hidden windows are never on screen, whatever their last
@@ -774,6 +825,11 @@ impl QueryState for PaneruQueryState {
     ) -> crate::errors::Result<Self> {
         let focused_entity = windows.focused().map(|(_, entity)| entity);
         let sliver_width = config.sliver_width();
+        let window_by_id: HashMap<WinID, Entity> = windows
+            .iter()
+            .map(|(window, entity)| (window.id(), entity))
+            .collect();
+        let mut active_space_cache: HashMap<u32, Option<WorkspaceId>> = HashMap::new();
 
         let active_display = displays
             .iter()
@@ -806,8 +862,8 @@ impl QueryState for PaneruQueryState {
             }
             .into_iter()
             .filter_map(|window_id| {
-                let (_, entity) = windows.find(window_id)?;
-                let (_, _, unmanaged) = windows.get_managed(entity)?;
+                let entity = *window_by_id.get(&window_id)?;
+                let (_, _, unmanaged) = windows.get_with_parent(entity)?;
                 (matches!(unmanaged, Some(Unmanaged::Floating)) && !strip.contains(entity))
                     .then_some(entity)
             });
@@ -816,10 +872,9 @@ impl QueryState for PaneruQueryState {
                 .into_iter()
                 .chain(floating)
                 .filter_map(|entity| {
-                    let (window, _, unmanaged) = windows.get_managed(entity)?;
-                    let (_, _, app_entity) = windows.find_parent(window.id())?;
+                    let (window, app_entity, unmanaged) = windows.get_with_parent(entity)?;
                     let app = apps.get(app_entity).ok()?;
-                    let bundle_id = app.bundle_id().unwrap_or_default().clone();
+                    let bundle_id = app.bundle_id().unwrap_or_default();
                     let app_name = app.name().to_string();
                     let title = window.title().unwrap_or_default();
                     let frame = windows.frame(entity);
@@ -871,23 +926,27 @@ impl QueryState for PaneruQueryState {
                 active.focused_window_title = Some(window.title.clone());
             }
 
+            let display_id = displays
+                .get(child.parent())
+                .ok()
+                .map(|(display, _, _)| display.id());
+            let visible = active_workspace
+                || (selected_workspace
+                    && display_id.is_some_and(|id| {
+                        *active_space_cache
+                            .entry(id)
+                            .or_insert_with(|| window_manager.active_display_space(id).ok())
+                            == Some(strip.id())
+                    }));
+
             virtual_workspaces.push(PaneruVirtualWorkspaceState {
                 number,
                 native_workspace_id: strip.id(),
                 active: active_workspace,
                 // Another display shows this strip when it is that display's
                 // selected virtual workspace on the Space the display shows now.
-                visible: active_workspace
-                    || selected_workspace
-                        && displays.get(child.parent()).is_ok_and(|(display, _, _)| {
-                            window_manager
-                                .active_display_space(display.id())
-                                .is_ok_and(|space| space == strip.id())
-                        }),
-                display_id: displays
-                    .get(child.parent())
-                    .ok()
-                    .map(|(display, _, _)| display.id()),
+                visible,
+                display_id,
                 windows: row_windows,
             });
 

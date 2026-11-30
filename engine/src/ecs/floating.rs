@@ -140,6 +140,18 @@ fn recheck_floats(
         {
             continue;
         }
+        let is_title_event = event.is_some_and(|(_, title)| *title);
+        let is_non_title_event = event.is_some_and(|(_, title)| !*title);
+        // Settled normal tiled windows (`DefaultTile` with post-open `FloatRecheck`
+        // finished) do not turn into AX dialogs on repeated focus/resize/title
+        // events. On title changes we still check explicit config rules below,
+        // so title-matched rules like Picture-in-Picture keep working immediately
+        // with zero AX dialog IPC.
+        let settled_default_tile =
+            *reason == FloatReason::DefaultTile && retry.is_none() && !config.is_changed();
+        if settled_default_tile && !timer && !is_title_event {
+            continue;
+        }
         // E2 owns ignored-display state. Never re-tile a window there.
         let frame = window.frame();
         if super::display::frame_on_display_set(frame, &present, &ignored) {
@@ -156,7 +168,16 @@ fn recheck_floats(
             window.confirm_fixed_size();
         }
         let properties = super::WindowProperties::new(app, window, &config);
-        let next = properties.float_reason;
+        // On a title-only change for an already-settled tiled window (or when no
+        // rule matched), skip the expensive AX dialog classification pass.
+        if settled_default_tile
+            && !timer
+            && !is_non_title_event
+            && properties.floating_rule().is_none()
+        {
+            continue;
+        }
+        let next = properties.classify_float(app, window, &config);
         if !config.float_recheck() && !config.is_changed() && reason.automatic() && next.automatic()
         {
             continue;

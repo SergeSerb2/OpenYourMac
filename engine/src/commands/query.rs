@@ -214,6 +214,16 @@ fn state_query_handler(mut messages: MessageReader<Event>, state: QueryStatePara
 
     for event in messages.read() {
         match event {
+            Event::StateQuery {
+                kind: crate::ecs::state::StateQueryKind::Active,
+                respond_to,
+            } => reply(
+                respond_to,
+                state
+                    .extract_active()
+                    .map_err(|err| err.to_string())
+                    .map(|active| Response::Query(wire::QueryPayload::Active(Box::new(active)))),
+            ),
             Event::StateQuery { kind, respond_to } => reply(
                 respond_to,
                 state

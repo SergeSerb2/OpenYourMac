@@ -307,7 +307,9 @@ impl OverlayManager {
             if let Some((window, stored)) = self.overlays.get_mut(i) {
                 if *stored == params {
                     // Keep geometry in sync cheaply (no forced redraw).
-                    window.setFrame_display(frame, false);
+                    if window.frame() != frame {
+                        window.setFrame_display(frame, false);
+                    }
                 } else {
                     let view = DimView::new(self.mtm, frame, &params);
                     window.setContentView(Some(&view));
@@ -479,14 +481,23 @@ impl FlashMessageView {
 pub struct FlashMessageManager {
     mtm: MainThreadMarker,
     window: Option<Retained<NSWindow>>,
+    last_rendered: Option<(String, u8, NSRect)>,
 }
 
 impl FlashMessageManager {
     pub fn new(mtm: MainThreadMarker) -> Self {
-        Self { mtm, window: None }
+        Self {
+            mtm,
+            window: None,
+            last_rendered: None,
+        }
     }
 
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
     pub fn show(&mut self, message: &str, opacity: f32, top_right_abs_cg: NSPoint) {
         let is_badge = message.chars().count() <= 2;
         let screen_h = primary_screen_height(self.mtm);
@@ -518,6 +529,16 @@ impl FlashMessageManager {
         let cocoa_origin_y = screen_h - (top_right_abs_cg.y + size.height + padding);
 
         let frame = NSRect::new(NSPoint::new(cocoa_origin_x, cocoa_origin_y), size);
+        let quantized_opacity = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if let Some((last_msg, last_alpha, last_frame)) = &self.last_rendered
+            && last_msg == message
+            && *last_alpha == quantized_opacity
+            && *last_frame == frame
+            && self.window.is_some()
+        {
+            return;
+        }
+        self.last_rendered = Some((message.to_string(), quantized_opacity, frame));
 
         if let Some(window) = &self.window {
             let view = FlashMessageView::new(
@@ -547,6 +568,7 @@ impl FlashMessageManager {
     }
 
     pub fn remove(&mut self) {
+        self.last_rendered = None;
         if let Some(window) = self.window.take() {
             window.orderOut(None::<&AnyObject>);
         }

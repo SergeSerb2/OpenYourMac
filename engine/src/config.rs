@@ -319,6 +319,21 @@ impl Config {
     /// # Returns
     ///
     /// A `Vec<WindowParams>` containing all matching window rules.
+    pub fn has_window_rules(&self) -> bool {
+        self.inner()
+            .windows
+            .as_ref()
+            .is_some_and(|windows| !windows.is_empty())
+    }
+
+    pub fn has_passthrough_rules(&self) -> bool {
+        self.inner().windows.as_ref().is_some_and(|windows| {
+            windows
+                .values()
+                .any(|params| !params.passthrough_keys().is_empty())
+        })
+    }
+
     pub fn find_window_properties(&self, title: &str, bundle_id: &str) -> Vec<WindowParams> {
         self.inner()
             .windows

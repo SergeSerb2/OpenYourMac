@@ -14,13 +14,14 @@ use bevy::time::Time;
 use objc2_foundation::NSPoint;
 use std::collections::HashSet;
 use std::pin::Pin;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use tracing::{Level, debug, error, info, instrument, trace, warn};
 
 use super::{
-    ActiveDisplayMarker, BProcess, ExistingMarker, FreshMarker, RepositionMarker, ResizeMarker,
-    RetryFrontSwitch, SpawnWindowTrigger, Timeout, VerifyWindowPosition,
+    ActiveDisplayMarker, BProcess, ConstrainedSize, ExistingMarker, FreshMarker, LastCommittedSize,
+    RepositionMarker, ResizeMarker, RetryFrontSwitch, SpawnWindowTrigger, Timeout,
+    VerifyWindowPosition,
 };
 
 use crate::config::{Config, decorations::BorderRadiusOption};
@@ -77,22 +78,28 @@ type ResizableWindows<'w, 's> = Query<
         &'static mut Bounds,
         Option<&'static Unmanaged>,
         Has<ResizeMarker>,
+        Option<&'static LastCommittedSize>,
+        Option<&'static ConstrainedSize>,
     ),
     Without<LayoutStrip>,
 >;
 
 const ANIAMTE_SNAP_THRESHOLD: f32 = 5.0;
 const LOOP_MAX_TIMEOUT_FRAME_ACTIVE_MS: u32 = 16;
-const LOOP_MAX_TIMEOUT_LOWPOWER_MS: u32 = 2000;
-// Real events (input, IPC, workspace changes, ...) wake the pump immediately
-// via `EventLoopWaker`, so this only bounds how late the free-running 1s
-// `on_timer` systems (`recover_lost_focus`, workspace refresh) can land, and
-// how long a dead event tap can go unnoticed between the 30s health sweeps.
-// Kept well under both: with no genuine work to do, this used to run the
-// whole schedule 20 times a second.
-const LOOP_MAX_TIMEOUT_MS: u32 = 500;
+const LOOP_MAX_TIMEOUT_PENDING_MS: u32 = 250;
+const LOOP_MAX_TIMEOUT_LOWPOWER_MS: u32 = 10_000;
+// Real events (input, IPC, workspace changes, AX notifications, config edits)
+// wake the pump immediately via `EventLoopWaker`. When truly idle with no
+// animations or short timers armed, sleep for up to 5 seconds per tick so the
+// daemon consumes ~0% idle CPU while still covering the 5s unordered-window
+// check and 30s event-tap health sweep.
+const LOOP_MAX_TIMEOUT_MS: u32 = 5_000;
 const TAP_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-const LOOP_TIMEOUT_STEP: u32 = 1;
+const LOOP_INITIAL_IDLE_TIMEOUT_MS: u32 = 16;
+/// Minimum interval between live AX animation steps (~60 Hz ceiling) and upper
+/// bound on a single integration step (matches `scroll::MAX_STEP_SECS`).
+const MIN_ANIMATION_STEP_SECS: f64 = 0.012;
+const MAX_ANIMATION_STEP_SECS: f64 = 1.0 / 30.0;
 
 /// How long [`pump_events`] may spend draining the incoming channel before it
 /// has to hand the frame back, and how many events it may take in one go.
@@ -636,11 +643,28 @@ pub(super) fn animate_entities(
     animate: Populated<(&mut Position, Entity, &RepositionMarker)>,
     time: Res<Time>,
     config: Res<Config>,
+    low_power_mode: Option<Res<LowPowerMode>>,
+    mut accum_dt: Local<f64>,
     mut commands: Commands,
 ) {
+    let raw_dt = time.delta_secs_f64();
+    let dt = if low_power_mode.is_some() {
+        // Live daemon: pace ease-out AX commits so stray event wakeups (AX
+        // echoes, notifications) never drive animations at hundreds of Hz.
+        let combined = *accum_dt + raw_dt;
+        if combined < MIN_ANIMATION_STEP_SECS {
+            *accum_dt = combined;
+            return;
+        }
+        *accum_dt = 0.0;
+        combined.min(MAX_ANIMATION_STEP_SECS)
+    } else {
+        raw_dt
+    };
+
     // Frame-rate-independent exponential smoothing (ease-out).
     // `animation_speed` is the decay rate (per second); higher = snappier.
-    let t = ease_out_factor(config.animation_speed(), time.delta_secs_f64());
+    let t = ease_out_factor(config.animation_speed(), dt);
 
     animate
         .into_iter()
@@ -662,7 +686,9 @@ pub(super) fn animate_entities(
                 "entity {entity} source {} dest {origin} t {t:.3} moving to {new_pos}",
                 position.0,
             );
-            position.0 = new_pos;
+            if position.0 != new_pos {
+                position.0 = new_pos;
+            }
             if finished && let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands.try_remove::<RepositionMarker>();
             }
@@ -684,10 +710,25 @@ pub(super) fn animate_resize_entities(
     animate: Populated<(&mut Bounds, Entity, &ResizeMarker)>,
     time: Res<Time>,
     config: Res<Config>,
+    low_power_mode: Option<Res<LowPowerMode>>,
+    mut accum_dt: Local<f64>,
     mut commands: Commands,
 ) {
+    let raw_dt = time.delta_secs_f64();
+    let dt = if low_power_mode.is_some() {
+        let combined = *accum_dt + raw_dt;
+        if combined < MIN_ANIMATION_STEP_SECS {
+            *accum_dt = combined;
+            return;
+        }
+        *accum_dt = 0.0;
+        combined.min(MAX_ANIMATION_STEP_SECS)
+    } else {
+        raw_dt
+    };
+
     // Matches animate_entities: exponential ease-out, frame-rate independent.
-    let t = ease_out_factor(config.animation_speed(), time.delta_secs_f64());
+    let t = ease_out_factor(config.animation_speed(), dt);
 
     animate
         .into_iter()
@@ -707,7 +748,9 @@ pub(super) fn animate_resize_entities(
                 "entity {entity} source {} dest {size} t {t:.3} resizing to {new_size}",
                 bounds.0,
             );
-            bounds.0 = new_size;
+            if bounds.0 != new_size {
+                bounds.0 = new_size;
+            }
             if finished && let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands.try_remove::<ResizeMarker>();
             }
@@ -746,16 +789,33 @@ pub(crate) fn pump_events(
         return;
     };
 
-    // Deliberately not paced to a frame period: waiting a full period put a
-    // floor under how soon a pump could start, so an event landing right after
-    // one returned had to wait out the rest of it. That latency is worse than
-    // the redundant work skipping the wait costs.
-    platform.pump_cocoa_event_loop(f64::from(*timeout) / 1000.0);
+    // Re-arm the waker *before* checking the channel: any event sent after this
+    // point either shows up in `try_recv` below or posts a Cocoa wake-up that
+    // ends `pump_cocoa_event_loop` immediately.
+    platform.rearm_waker();
+    let mut prefetched = match incoming_events.try_recv() {
+        Ok(event) => Some(event),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => {
+            exit.write(AppExit::Success);
+            return;
+        }
+    };
+
+    // If an event is already queued, drain Cocoa without sleeping; otherwise
+    // let Cocoa block up to `*timeout` ms until a real OS event or waker lands.
+    let sleep_secs = if prefetched.is_some() {
+        0.0
+    } else {
+        f64::from(*timeout) / 1000.0
+    };
+    platform.pump_cocoa_event_loop(sleep_secs);
 
     let deadline = Instant::now() + PUMP_BUDGET;
     let mut received_events = Vec::new();
     let mut pending_mouse = None;
     let mut woke = false;
+    let mut substantive_event = false;
 
     // `true` when the channel went quiet, `false` when a cap sent us home with
     // events still queued. Only the quiet case may back the poll timeout off.
@@ -770,20 +830,27 @@ pub(crate) fn pump_events(
             break false;
         }
 
-        // Polled before any timed wait: the Cocoa pump above already did this
-        // frame's sleeping, so a quiet channel used to cost another millisecond.
-        let received = match incoming_events.try_recv() {
-            Err(TryRecvError::Empty) => incoming_events.recv_timeout(Duration::from_millis(1)),
-            Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
-            Ok(event) => Ok(event),
+        // Pure non-blocking drain: `pump_cocoa_event_loop` already performed
+        // this frame's sleep and `EventLoopWaker` wakes it on channel sends.
+        let received = match prefetched.take() {
+            Some(event) => Ok(event),
+            None => incoming_events.try_recv(),
         };
         match received {
-            Ok(Event::Exit) | Err(RecvTimeoutError::Disconnected) => {
+            Ok(Event::Exit) | Err(TryRecvError::Disconnected) => {
                 exit.write(AppExit::Success);
                 return;
             }
             Ok(event) => {
                 woke |= matches!(event, Event::SystemWoke { .. });
+                // Read-only IPC queries do not schedule animations or timers,
+                // so they must not collapse deep idle sleep back down to 16ms.
+                if !matches!(
+                    event,
+                    Event::StateQuery { .. } | Event::WindowSetQuery { .. }
+                ) {
+                    substantive_event = true;
+                }
                 if matches!(event, Event::DockDidRestart { .. }) {
                     platform.dock_restarted();
                     // An exit from the old Dock may never arrive. Clear its
@@ -796,9 +863,8 @@ pub(crate) fn pump_events(
                     received_events.extend(pending_mouse.take());
                     received_events.push(event);
                 }
-                *timeout = LOOP_TIMEOUT_STEP;
             }
-            Err(RecvTimeoutError::Timeout) => break true,
+            Err(TryRecvError::Empty) => break true,
         }
     };
 
@@ -806,20 +872,29 @@ pub(crate) fn pump_events(
     received_events.extend(pending_mouse.take());
     messages.write_batch(received_events);
 
-    if drained {
-        let frame_active = activity.mid_frame();
+    if !drained {
+        // Still backed up: come straight back without sleeping.
+        *timeout = 0;
+    } else if activity.mid_frame() {
+        // Active animation / scroll / HUD fade: pace cleanly at ~60 Hz.
+        *timeout = LOOP_MAX_TIMEOUT_FRAME_ACTIVE_MS;
+    } else if substantive_event {
+        // An event may spawn an animation or timer later this tick; check back
+        // in one frame, then back off exponentially if nothing stays active.
+        *timeout = LOOP_INITIAL_IDLE_TIMEOUT_MS;
+    } else {
         let low_power = low_power_mode.is_some_and(|low_power| low_power.0);
-        let timeout_limit = if frame_active {
-            LOOP_MAX_TIMEOUT_FRAME_ACTIVE_MS
+        let timeout_limit = if activity.has_pending_timers() {
+            LOOP_MAX_TIMEOUT_PENDING_MS
         } else if low_power {
             LOOP_MAX_TIMEOUT_LOWPOWER_MS
         } else {
             LOOP_MAX_TIMEOUT_MS
         };
-        *timeout = timeout.min(timeout_limit) + LOOP_TIMEOUT_STEP;
-    } else {
-        // Still backed up: come straight back rather than sleeping on it.
-        *timeout = LOOP_TIMEOUT_STEP;
+        let next = (*timeout)
+            .max(LOOP_INITIAL_IDLE_TIMEOUT_MS)
+            .saturating_mul(2);
+        *timeout = next.min(timeout_limit);
     }
 
     // macOS can invalidate the event tap while the machine sleeps without ever
@@ -849,7 +924,16 @@ pub(super) fn window_resized_update_frame(
             continue;
         };
 
-        let Some((mut window, entity, position, mut bounds, unmanaged, resizing)) = windows
+        let Some((
+            mut window,
+            entity,
+            position,
+            mut bounds,
+            unmanaged,
+            resizing,
+            last_committed,
+            constrained,
+        )) = windows
             .iter_mut()
             .find(|window| window.0.id() == *window_id)
         else {
@@ -896,6 +980,25 @@ pub(super) fn window_resized_update_frame(
             if tabbed {
                 bounds.bypass_change_detection().0 = new_frame.size();
             } else {
+                // If macOS or the app snapped a size we just committed (with no
+                // mouse drag), record the constraint so `layout_strip_changed`
+                // does not immediately re-request the rejected size in a loop.
+                if last_committed.is_some_and(|committed| {
+                    committed.size == old_frame.size()
+                        && committed.at.elapsed() < Duration::from_secs(1)
+                }) && !crate::platform::input::mouse_held()
+                {
+                    if let Ok(mut cmd) = commands.get_entity(entity) {
+                        cmd.try_insert(ConstrainedSize {
+                            requested: old_frame.size(),
+                            actual: new_frame.size(),
+                        });
+                    }
+                } else if constrained.is_some_and(|c| c.actual != new_frame.size())
+                    && let Ok(mut cmd) = commands.get_entity(entity)
+                {
+                    cmd.try_remove::<ConstrainedSize>();
+                }
                 bounds.0 = new_frame.size();
             }
         }
@@ -936,7 +1039,7 @@ pub(super) fn window_resized_update_frame(
         let diff = old_frame.min.y - new_frame.min.y;
         if diff.abs() > 0
             && let Some(above_entity) = strip.above(entity)
-            && let Ok((_, _, _, mut above_bounds, _, _)) = windows.get_mut(above_entity)
+            && let Ok((_, _, _, mut above_bounds, _, _, _, _)) = windows.get_mut(above_entity)
             && above_bounds.0.y - diff > 200
         {
             above_bounds.0.y -= diff;
@@ -1061,6 +1164,7 @@ pub(crate) fn gather_initial_processes(
             commands.insert_resource(shared);
         }
         (None, Some(config)) => commands.insert_resource(config),
+        (None, None) => commands.insert_resource(Config::default()),
         _ => {}
     }
 }
@@ -1191,12 +1295,30 @@ pub(super) fn update_overlays(
 pub(super) fn commit_window_position(
     mut moved_windows: Populated<(&mut Window, &Position), Changed<Position>>,
 ) {
+    let pending = moved_windows
+        .iter()
+        .filter(|(window, position)| window.frame().min != position.0)
+        .count();
+    if pending == 0 {
+        return;
+    }
+    if pending <= 2 {
+        // Avoid waking `ComputeTaskPool` worker threads for 1–2 window moves.
+        for (mut window, position) in &mut moved_windows {
+            if window.frame().min != position.0 {
+                objc2::rc::autoreleasepool(|_| window.reposition(position.0));
+            }
+        }
+        return;
+    }
     // `par_iter_mut` runs on `ComputeTaskPool` worker threads, which have no
     // `CFRunLoop` of their own to drain thread-local autorelease pools.
     moved_windows
         .par_iter_mut()
         .for_each(|(mut window, position)| {
-            objc2::rc::autoreleasepool(|_| window.reposition(position.0));
+            if window.frame().min != position.0 {
+                objc2::rc::autoreleasepool(|_| window.reposition(position.0));
+            }
         });
 }
 
@@ -1228,14 +1350,51 @@ pub(super) fn verify_window_position(
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_size(
     active_display: ActiveDisplay,
-    mut resized_windows: Populated<(&mut Window, &Bounds, &mut WidthRatio), Changed<Bounds>>,
+    mut resized_windows: Populated<
+        (
+            Entity,
+            &mut Window,
+            &Bounds,
+            &mut WidthRatio,
+            Has<ResizeMarker>,
+        ),
+        Changed<Bounds>,
+    >,
+    mut commands: Commands,
 ) {
     let display_bounds = active_display.bounds();
+    let display_width = f64::from(display_bounds.width());
+    let now = Instant::now();
+    let mut pending = 0usize;
+    for (entity, window, size, mut width_ratio, resizing) in &mut resized_windows {
+        width_ratio.0 = f64::from(size.0.x) / display_width;
+        if window.frame().size() != size.0 {
+            pending += 1;
+            if !resizing && let Ok(mut cmd) = commands.get_entity(entity) {
+                cmd.try_insert(LastCommittedSize {
+                    size: size.0,
+                    at: now,
+                });
+            }
+        }
+    }
+    if pending == 0 {
+        return;
+    }
+    if pending <= 2 {
+        for (_, mut window, size, _, _) in &mut resized_windows {
+            if window.frame().size() != size.0 {
+                objc2::rc::autoreleasepool(|_| window.resize(size.0));
+            }
+        }
+        return;
+    }
     resized_windows
         .par_iter_mut()
-        .for_each(|(mut window, size, mut width_ratio)| {
-            width_ratio.0 = f64::from(size.0.x) / f64::from(display_bounds.width());
-            objc2::rc::autoreleasepool(|_| window.resize(size.0));
+        .for_each(|(_, mut window, size, _, _)| {
+            if window.frame().size() != size.0 {
+                objc2::rc::autoreleasepool(|_| window.resize(size.0));
+            }
         });
 }
 
@@ -1454,9 +1613,6 @@ pub(crate) fn regroup_stray_native_tabs(
     else {
         return;
     };
-    let Some(on_screen) = window_manager.windows_on_screen() else {
-        return;
-    };
 
     // Column tops only: a window sharing a column is already grouped, and
     // stacked siblings never share a frame.
@@ -1470,29 +1626,66 @@ pub(crate) fn regroup_stray_native_tabs(
             Column::Stack(_) | Column::Tabs(_) | Column::Fullscren(_) => None,
         })
         .collect::<Vec<_>>();
-    // One accessibility round trip per app, not per window: this runs on a timer
-    // and the call crosses into the app.
-    let mut ax_windows: EntityHashMap<Vec<WinID>> = EntityHashMap::default();
-    let columns = tops
+    if strays.is_empty() || tops.len() < 2 {
+        return;
+    }
+
+    // Pure in-memory prefilter before making any WindowServer or cross-process
+    // AX calls: two columns can only fold together if they belong to the same
+    // app and share an identical frame (within 1 px). In steady state this
+    // exits immediately with zero IPC.
+    let settled = tops
         .into_iter()
         .filter_map(|entity| windows.get(entity).ok())
         .map(
             |(entity, window, Position(position), Bounds(bounds), child)| {
-                let app = child.parent();
-                let ax_window_ids = ax_windows.entry(app).or_insert_with(|| {
-                    apps.get(app)
-                        .map(|app| app.ax_window_ids())
-                        .unwrap_or_default()
-                });
-                (
-                    entity,
-                    app_shows_window(ax_window_ids, &on_screen, window.id()),
-                    *position,
-                    *bounds,
-                    app,
-                )
+                (entity, window.id(), *position, *bounds, child.parent())
             },
         )
+        .collect::<Vec<_>>();
+    let candidate_apps = settled
+        .iter()
+        .filter(|(entity, ..)| strays.contains(entity))
+        .filter_map(|(hidden, _, position, bounds, app)| {
+            settled
+                .iter()
+                .any(|(other, _, other_pos, other_bounds, other_app)| {
+                    other != hidden
+                        && other_app == app
+                        && other_pos.chebyshev_distance(*position) <= 1
+                        && other_bounds.chebyshev_distance(*bounds) <= 1
+                })
+                .then_some(*app)
+        })
+        .collect::<bevy::ecs::entity::EntityHashSet>();
+    if candidate_apps.is_empty() {
+        return;
+    }
+
+    let Some(on_screen) = window_manager.windows_on_screen() else {
+        return;
+    };
+
+    // Query AX window lists only for the specific app(s) with overlapping
+    // same-frame columns.
+    let mut ax_windows: EntityHashMap<Vec<WinID>> = EntityHashMap::default();
+    let columns = settled
+        .into_iter()
+        .filter(|(.., app)| candidate_apps.contains(app))
+        .map(|(entity, window_id, position, bounds, app)| {
+            let ax_window_ids = ax_windows.entry(app).or_insert_with(|| {
+                apps.get(app)
+                    .map(|app| app.ax_window_ids())
+                    .unwrap_or_default()
+            });
+            (
+                entity,
+                app_shows_window(ax_window_ids, &on_screen, window_id),
+                position,
+                bounds,
+                app,
+            )
+        })
         .collect::<Vec<_>>();
 
     let mut regrouped = Vec::new();

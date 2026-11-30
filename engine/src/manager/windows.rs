@@ -38,10 +38,30 @@ use crate::util::{AXUIAttributes, AXUIWrapper, MacResult};
 static ENHANCED_UI: LazyLock<Mutex<HashMap<Pid, Arc<Mutex<EnhancedUiState>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// How long to trust a `false` `AXEnhancedUserInterface` read before re-probing
+/// the app over cross-process AX IPC. Avoids firing an AX read on every 60 Hz
+/// animation frame while still noticing if VoiceOver/Assistive features turn on.
+const ENHANCED_UI_RECHECK_TTL: Duration = Duration::from_secs(30);
+/// Cooldown before retrying an identical failing AX position/size write, and
+/// minimum interval between repeated warning logs for the same window.
+const AX_RETRY_COOLDOWN: Duration = Duration::from_millis(250);
+const AX_WARN_COOLDOWN: Duration = Duration::from_secs(5);
+
 #[derive(Default)]
 struct EnhancedUiState {
     count: usize,
     restore_pending: bool,
+    /// True after the app answered `kAXErrorAttributeUnsupported` (-25208) when
+    /// disabling `AXEnhancedUserInterface`, so we stop retrying forever.
+    unsupported: bool,
+    last_checked_false: Option<Instant>,
+}
+
+pub(super) fn forget_enhanced_ui_pid(pid: Pid) {
+    ENHANCED_UI
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&pid);
 }
 
 struct EnhancedUiGuard {
@@ -57,14 +77,19 @@ impl Drop for EnhancedUiGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.count -= 1;
         if state.count == 0 {
-            let result = unsafe {
+            let status = unsafe {
                 AXUIElementSetAttributeValue(
                     self.app.as_ptr(),
                     CFString::from_static_str("AXEnhancedUserInterface").as_ref(),
                     kCFBooleanTrue.unwrap(),
                 )
+            };
+            if status == accessibility_sys::kAXErrorAttributeUnsupported {
+                state.unsupported = true;
+                state.restore_pending = false;
+                return;
             }
-            .to_result(function_name!());
+            let result = status.to_result(function_name!());
             // Keep the restoration obligation if the app temporarily stops answering.
             state.restore_pending = result.is_err();
             if let Err(err) = result {
@@ -210,6 +235,13 @@ pub struct WindowOS {
     /// `kAXTitleChangedNotification`. Missing that notification is the one
     /// way this can go stale.
     title: RwLock<Option<String>>,
+    /// Set after AX reports `kAXErrorInvalidUIElement` (-25202), preventing
+    /// repeated failed IPC against a torn-down element until it is reaped.
+    invalid_element: bool,
+    last_failed_pos: Option<(Origin, Instant)>,
+    last_failed_size: Option<(Size, Instant)>,
+    last_warn_pos: Option<Instant>,
+    last_warn_size: Option<Instant>,
 }
 
 impl WindowOS {
@@ -276,6 +308,11 @@ impl WindowOS {
             pid: OnceLock::new(),
             app_reference: OnceLock::new(),
             title: RwLock::new(None),
+            invalid_element: false,
+            last_failed_pos: None,
+            last_failed_size: None,
+            last_warn_pos: None,
+            last_warn_size: None,
         };
 
         // Read each attribute once, checking the shared scan budget before
@@ -354,22 +391,40 @@ impl WindowOS {
         let mut transition = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if transition.unsupported {
+            return None;
+        }
         if transition.count == 0 && !transition.restore_pending {
+            if transition
+                .last_checked_false
+                .is_some_and(|checked| checked.elapsed() < ENHANCED_UI_RECHECK_TTL)
+            {
+                return None;
+            }
             let attr = CFString::from_static_str("AXEnhancedUserInterface");
-            // False and failed queries are transient. Neither proves that this
-            // app will never need the workaround on a later operation.
             if !app
                 .get_attribute::<CFBoolean>(&attr)
                 .is_ok_and(|v| CFBoolean::value(&v))
             {
+                transition.last_checked_false = Some(Instant::now());
                 return None;
             }
-            unsafe {
+            transition.last_checked_false = None;
+            let status = unsafe {
                 AXUIElementSetAttributeValue(app.as_ptr(), attr.as_ref(), kCFBooleanFalse.unwrap())
+            };
+            if status == accessibility_sys::kAXErrorAttributeUnsupported {
+                transition.unsupported = true;
+                debug!(
+                    pid,
+                    "app does not support mutating AXEnhancedUserInterface; skipping"
+                );
+                return None;
             }
-            .to_result(function_name!())
-            .inspect_err(|err| warn!("error disabling enhanced UI: {err}"))
-            .ok()?;
+            status
+                .to_result(function_name!())
+                .inspect_err(|err| warn!("error disabling enhanced UI: {err}"))
+                .ok()?;
             transition.restore_pending = true;
         }
         transition.count += 1;
@@ -377,7 +432,7 @@ impl WindowOS {
         Some(EnhancedUiGuard { state, app })
     }
 
-    fn set_ax_position(&mut self, origin: Origin) -> Result<()> {
+    fn set_ax_position(&mut self, origin: Origin) -> std::result::Result<(), (i32, Error)> {
         let mut point = CGPoint::new(
             f64::from(origin.x + self.horizontal_padding),
             f64::from(origin.y + self.vertical_padding),
@@ -388,22 +443,24 @@ impl WindowOS {
                 NonNull::from(&mut point).as_ptr().cast(),
             )
         };
-        let position = AXUIWrapper::from_retained(position_ref)?;
-        unsafe {
+        let position = AXUIWrapper::from_retained(position_ref).map_err(|err| (0, err))?;
+        let status = unsafe {
             AXUIElementSetAttributeValue(
                 self.ax_element.as_ptr(),
                 CFString::from_static_str(kAXPositionAttribute).as_ref(),
                 position.as_ref(),
             )
-        }
-        .to_result(function_name!())?;
+        };
+        status
+            .to_result(function_name!())
+            .map_err(|err| (status, err))?;
         let size = self.frame.size();
         self.frame.min = origin;
         self.frame.max = origin + size;
         Ok(())
     }
 
-    fn set_ax_size(&mut self, size: Size) -> Result<()> {
+    fn set_ax_size(&mut self, size: Size) -> std::result::Result<(), (i32, Error)> {
         let width_padding = 2 * self.horizontal_padding;
         let height_padding = 2 * self.vertical_padding;
         let mut cgsize = CGSize::new(
@@ -416,15 +473,17 @@ impl WindowOS {
                 NonNull::from(&mut cgsize).as_ptr().cast(),
             )
         };
-        let size_value = AXUIWrapper::from_retained(size_ref)?;
-        unsafe {
+        let size_value = AXUIWrapper::from_retained(size_ref).map_err(|err| (0, err))?;
+        let status = unsafe {
             AXUIElementSetAttributeValue(
                 self.ax_element.as_ptr(),
                 CFString::from_static_str(kAXSizeAttribute).as_ref(),
                 size_value.as_ref(),
             )
-        }
-        .to_result(function_name!())?;
+        };
+        status
+            .to_result(function_name!())
+            .map_err(|err| (status, err))?;
         self.frame.max = self.frame.min + size;
         Ok(())
     }
@@ -544,27 +603,77 @@ impl WindowApi for WindowOS {
 
     #[instrument(level = Level::TRACE)]
     fn reposition(&mut self, origin: Origin) {
-        if self.frame.min == origin {
-            trace!("already in position.");
+        if self.frame.min == origin || self.invalid_element {
+            trace!("already in position or element invalid.");
+            return;
+        }
+        if self
+            .last_failed_pos
+            .is_some_and(|(failed, at)| failed == origin && at.elapsed() < AX_RETRY_COOLDOWN)
+        {
             return;
         }
         let _enhanced_ui = self.disable_enhanced_ui();
-        if let Err(err) = self.set_ax_position(origin) {
-            warn!(window = self.id, "error setting AX position: {err}");
+        if let Err((status, err)) = self.set_ax_position(origin) {
+            let now = Instant::now();
+            self.last_failed_pos = Some((origin, now));
+            if status == accessibility_sys::kAXErrorInvalidUIElement {
+                self.invalid_element = true;
+                debug!(
+                    window = self.id,
+                    "window AX element invalid during reposition: {err}"
+                );
+            } else if self
+                .last_warn_pos
+                .is_none_or(|last| now.duration_since(last) >= AX_WARN_COOLDOWN)
+            {
+                self.last_warn_pos = Some(now);
+                warn!(window = self.id, "error setting AX position: {err}");
+            }
+        } else {
+            self.last_failed_pos = None;
         }
     }
 
     #[instrument(level = Level::TRACE)]
     fn resize(&mut self, size: Size) {
-        if self.frame.size() == size {
-            trace!("already correct size.");
+        if self.frame.size() == size || self.invalid_element {
+            trace!("already correct size or element invalid.");
+            return;
+        }
+        if self
+            .last_failed_size
+            .is_some_and(|(failed, at)| failed == size && at.elapsed() < AX_RETRY_COOLDOWN)
+        {
             return;
         }
         let previous_frame = self.frame;
         let target_origin = previous_frame.min;
         let _enhanced_ui = self.disable_enhanced_ui();
-        if let Err(err) = self.set_ax_size(size) {
-            warn!(window = self.id, "error setting AX size: {err}");
+        if let Err((status, err)) = self.set_ax_size(size) {
+            let now = Instant::now();
+            self.last_failed_size = Some((size, now));
+            if status == accessibility_sys::kAXErrorInvalidUIElement {
+                self.invalid_element = true;
+                debug!(
+                    window = self.id,
+                    "window AX element invalid during resize: {err}"
+                );
+            } else if self
+                .last_warn_size
+                .is_none_or(|last| now.duration_since(last) >= AX_WARN_COOLDOWN)
+            {
+                self.last_warn_size = Some(now);
+                warn!(window = self.id, "error setting AX size: {err}");
+            }
+            return;
+        }
+        self.last_failed_size = None;
+
+        // `resize_staging_origin` can only trigger when widening a window past
+        // its previous width; shrinking or height-only resizes never need the
+        // extra synchronous `update_frame()` AX round trips.
+        if size.x <= previous_frame.width() {
             return;
         }
 
@@ -588,7 +697,7 @@ impl WindowApi for WindowOS {
             );
             staged = true;
             previous_observed_frame = actual_frame;
-            if let Err(err) = self
+            if let Err((_, err)) = self
                 .set_ax_position(staging_origin)
                 .and_then(|()| self.set_ax_size(size))
             {
@@ -605,7 +714,7 @@ impl WindowApi for WindowOS {
                     "completed staged AX resize"
                 );
             }
-            if let Err(err) = self.set_ax_position(target_origin) {
+            if let Err((_, err)) = self.set_ax_position(target_origin) {
                 warn!(
                     window = self.id,
                     "error restoring AX position after resize: {err}"
@@ -879,81 +988,82 @@ pub fn classify_float(
     let Some(element) = window.element() else {
         return FloatReason::DefaultTile;
     };
-    let subrole = window.subrole().unwrap_or_default();
-    let role = window.role().unwrap_or_default();
-    let get = |name: &str| {
-        element
-            .get_attribute::<CFType>(&CFString::from_str(name))
-            .ok()
-    };
-    let modal = element
-        .get_attribute::<CFBoolean>(&CFString::from_str("AXModal"))
-        .is_ok_and(|v| CFBoolean::value(&v));
-    let fixed = non_resizable(&element);
-    let first_fixed = *window.1.first.get_or_init(|| fixed);
     if !config.float_dialogs() {
         return FloatReason::DefaultTile;
     }
+    if bundle_id.to_ascii_lowercase().contains("quicklook")
+        || window
+            .identifier()
+            .is_ok_and(|id| id.to_ascii_lowercase().contains("quicklook"))
     {
+        return FloatReason::Dialog;
+    }
+
+    let first_fixed = *window.1.first.get_or_init(|| non_resizable(&element));
+    let frame = window.frame();
+    let center = CGPoint::new(f64::from(frame.center().x), f64::from(frame.center().y));
+    let mut display = objc2_core_graphics::CGMainDisplayID();
+    let mut count = 0;
+    unsafe {
+        objc2_core_graphics::CGGetDisplaysWithPoint(center, 1, &raw mut display, &raw mut count);
+    }
+    let screen = objc2_core_graphics::CGDisplayBounds(display);
+    let near_display = f64::from(frame.width()) >= screen.size.width * 0.8
+        && f64::from(frame.height()) >= screen.size.height * 0.8;
+
+    if !near_display {
         // Native tab controls are stronger evidence than generic panel controls.
         let native_tabs = element
             .get_attribute::<CFArray<AXUIWrapper>>(&CFString::from_str("AXTabs"))
             .is_ok_and(|tabs| !tabs.is_empty());
-        let quicklook = bundle_id.to_ascii_lowercase().contains("quicklook")
-            || window
-                .identifier()
-                .is_ok_and(|id| id.to_ascii_lowercase().contains("quicklook"));
-        if quicklook {
-            return FloatReason::Dialog;
-        }
-        let frame = window.frame();
-        let center = CGPoint::new(f64::from(frame.center().x), f64::from(frame.center().y));
-        let mut display = objc2_core_graphics::CGMainDisplayID();
-        let mut count = 0;
-        unsafe {
-            objc2_core_graphics::CGGetDisplaysWithPoint(
-                center,
-                1,
-                &raw mut display,
-                &raw mut count,
-            );
-        }
-        let screen = objc2_core_graphics::CGDisplayBounds(display);
-        let near_display = f64::from(frame.width()) >= screen.size.width * 0.8
-            && f64::from(frame.height()) >= screen.size.height * 0.8;
-        let small = f64::from(frame.width()) < screen.size.width * 0.7
-            && f64::from(frame.height()) < screen.size.height * 0.7;
-        let app = window.pid().ok().and_then(|pid| {
-            AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(pid) }).ok()
-        });
-        let siblings = app
-            .and_then(|app| app.windows().ok())
-            .map(|windows| windows.len());
-        let sole_normal = !modal && subrole == kAXStandardWindowSubrole && siblings == Some(1);
-        let attached = element
-            .get_attribute::<AXUIWrapper>(&CFString::from_str("AXParent"))
-            .is_ok_and(|parent| parent.role().is_ok_and(|r| r == kAXWindowRole));
-        let panel = matches!(
-            subrole.as_str(),
-            "AXDialog" | "AXSystemDialog" | "AXFloatingWindow"
-        ) || matches!(role.as_str(), "AXSheet" | "AXDialog");
-        if !native_tabs
-            && !near_display
-            && !sole_normal
-            && (panel
-                || modal
-                || attached
-                || (small
-                    && get("AXMinimizeButton").is_none()
-                    && siblings.is_some_and(|n| n > 1)
-                    && !subrole.is_empty()
-                    && subrole != kAXStandardWindowSubrole
-                    && subrole != kAXUnknownSubrole))
-        {
-            return FloatReason::Dialog;
+        if !native_tabs {
+            let subrole = window.subrole().unwrap_or_default();
+            let role = window.role().unwrap_or_default();
+            let modal = element
+                .get_attribute::<CFBoolean>(&CFString::from_str("AXModal"))
+                .is_ok_and(|v| CFBoolean::value(&v));
+            let panel = matches!(
+                subrole.as_str(),
+                "AXDialog" | "AXSystemDialog" | "AXFloatingWindow"
+            ) || matches!(role.as_str(), "AXSheet" | "AXDialog");
+            let attached = !panel
+                && !modal
+                && element
+                    .get_attribute::<AXUIWrapper>(&CFString::from_str("AXParent"))
+                    .is_ok_and(|parent| parent.role().is_ok_and(|r| r == kAXWindowRole));
+            let small = f64::from(frame.width()) < screen.size.width * 0.7
+                && f64::from(frame.height()) < screen.size.height * 0.7;
+            let small_non_standard = !panel
+                && !modal
+                && !attached
+                && small
+                && !subrole.is_empty()
+                && subrole != kAXStandardWindowSubrole
+                && subrole != kAXUnknownSubrole
+                && element
+                    .get_attribute::<CFType>(&CFString::from_str("AXMinimizeButton"))
+                    .is_err();
+
+            if panel || modal || attached || small_non_standard {
+                let siblings = window
+                    .pid()
+                    .ok()
+                    .and_then(|pid| {
+                        AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(pid) })
+                            .ok()
+                    })
+                    .and_then(|app| app.windows().ok())
+                    .map(|windows| windows.len());
+                let sole_normal =
+                    !modal && subrole == kAXStandardWindowSubrole && siblings == Some(1);
+                if !sole_normal && (panel || modal || attached || siblings.is_some_and(|n| n > 1)) {
+                    return FloatReason::Dialog;
+                }
+            }
         }
     }
-    if first_fixed && fixed && window.1.confirmed.load(Ordering::Relaxed) {
+
+    if first_fixed && window.1.confirmed.load(Ordering::Relaxed) && non_resizable(&element) {
         FloatReason::FixedSize
     } else {
         FloatReason::DefaultTile

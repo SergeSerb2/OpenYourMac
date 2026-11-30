@@ -230,6 +230,7 @@ fn workspace_change_handler(
     {
         return;
     }
+    crate::manager::app::set_focused_window_hint(None);
     let (active_display, display_entity) = *active_display;
 
     let Ok(workspace_id) = window_manager.active_display_space(active_display.id()) else {
@@ -586,28 +587,59 @@ fn find_orphaned_workspaces(
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn cleanup_unordered_windows(
     windows: Query<&Window>,
-    workspaces: Query<&LayoutStrip>,
+    workspaces: Query<(&LayoutStrip, Has<ActiveWorkspaceMarker>)>,
+    displays: Query<&Display>,
     window_manager: Res<WindowManager>,
     mut commands: Commands,
 ) {
-    let windows = workspaces
+    let mut active_spaces: HashSet<WorkspaceId> = displays
         .iter()
-        .flat_map(|strip| {
-            strip
-                .all_windows()
-                .into_iter()
-                .filter(|entity| !strip.tabbed(*entity))
-        })
-        .filter_map(|entity| windows.get(entity).ok());
+        .filter_map(|display| window_manager.active_display_space(display.id()).ok())
+        .collect();
+    for (strip, active) in &workspaces {
+        if active {
+            active_spaces.insert(strip.id());
+        }
+    }
 
-    for window in windows {
-        let window_id = window.id();
-        if window_manager.window_is_unordered(window_id) && window.role().is_err() {
-            debug!("Window {window_id} is unordered; removing it.");
-            commands.trigger(SendMessageTrigger(Event::WindowDestroyed {
-                window_id,
-                source: DestroySource::Accessibility,
-            }));
+    // For inactive Spaces, `SLSWindowIsOrderedIn` returns 0 even for healthy
+    // live windows, so calling `window.role()` unconditionally would fire a
+    // synchronous cross-process AX IPC per off-space window on every tick.
+    // Query the Space's window list once per inactive Space and only fall back
+    // to AX `window.role()` when the window is absent from that list as well.
+    let mut inactive_space_windows: std::collections::HashMap<WorkspaceId, Option<HashSet<WinID>>> =
+        std::collections::HashMap::new();
+
+    for (strip, _) in &workspaces {
+        let space_id = strip.id();
+        let on_active_space = active_spaces.contains(&space_id);
+        for entity in strip
+            .all_windows()
+            .into_iter()
+            .filter(|entity| !strip.tabbed(*entity))
+        {
+            let Ok(window) = windows.get(entity) else {
+                continue;
+            };
+            let window_id = window.id();
+            if !on_active_space {
+                let present = inactive_space_windows.entry(space_id).or_insert_with(|| {
+                    window_manager
+                        .windows_in_workspace(space_id)
+                        .ok()
+                        .map(|ids| ids.into_iter().collect())
+                });
+                if present.as_ref().is_some_and(|ids| ids.contains(&window_id)) {
+                    continue;
+                }
+            }
+            if window_manager.window_is_unordered(window_id) && window.role().is_err() {
+                debug!("Window {window_id} is unordered; removing it.");
+                commands.trigger(SendMessageTrigger(Event::WindowDestroyed {
+                    window_id,
+                    source: DestroySource::Accessibility,
+                }));
+            }
         }
     }
 }

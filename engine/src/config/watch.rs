@@ -1,34 +1,51 @@
-//! Watch pathnames, including replacement files and retargeted symlinks.
-use std::path::{Path, absolute};
-use std::time::Duration;
+//! Watch pathnames with native OS file events (FSEvents on macOS), including
+//! atomic replacement files and symlink targets, with zero idle polling.
+use std::path::{Path, PathBuf, absolute};
 
-use notify::{Event, EventHandler, EventKind, PollWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventHandler, EventKind, RecursiveMode, Watcher};
 
 use crate::errors::{Error, Result};
+
+fn resolved_target(path: &Path) -> Option<PathBuf> {
+    let target = crate::util::symlink_target(path)?;
+    let joined = if target.is_absolute() {
+        target
+    } else {
+        path.parent()?.join(target)
+    };
+    std::fs::canonicalize(&joined)
+        .ok()
+        .or_else(|| absolute(&joined).ok())
+}
 
 pub fn setup(path: &Path, handler: impl EventHandler) -> Result<Box<dyn Watcher>> {
     let path = absolute(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| Error::InvalidConfig("config path must name a file".into()))?;
-    if let Some(target) = crate::util::symlink_target(&path) {
+    // Native OS watcher on the parent directory: handles atomic temp-file
+    // renames, direct edits, creation/removal, and symlink retargeting without
+    // waking up every second to hash the directory. Keep watching when the file
+    // disappears; never unwatch on Remove.
+    let mut watcher = notify::recommended_watcher(handler)?;
+    watcher.watch(parent, RecursiveMode::NonRecursive)?;
+    if let Some(target) = resolved_target(&path) {
         tracing::debug!(
             "watching config symlink {} -> {}",
             path.display(),
             target.display()
         );
+        if let Some(target_parent) = target.parent()
+            && target_parent != parent
+            && target_parent.exists()
+            && let Err(err) = watcher.watch(target_parent, RecursiveMode::NonRecursive)
+        {
+            tracing::warn!(
+                "watching config symlink target dir '{}': {err}",
+                target_parent.display()
+            );
+        }
     }
-    // Polling follows the configured pathname afresh on every scan. Content
-    // hashes also detect same-second writes and older symlink targets. Keep the
-    // directory watch alive when the file disappears; never unwatch on Remove.
-    let mut watcher = PollWatcher::new(
-        handler,
-        notify::Config::default()
-            .with_poll_interval(Duration::from_secs(1))
-            .with_compare_contents(true)
-            .with_follow_symlinks(true),
-    )?;
-    watcher.watch(parent, RecursiveMode::NonRecursive)?;
     Ok(Box::new(watcher))
 }
 
@@ -42,7 +59,21 @@ pub fn affects(event: &Event, path: &Path) -> bool {
     let Ok(path) = absolute(path) else {
         return false;
     };
+    let canonical = std::fs::canonicalize(&path).ok();
     event.paths.iter().any(|changed| {
-        absolute(changed).is_ok_and(|changed| path == changed || path.starts_with(changed))
+        let Ok(changed) = absolute(changed) else {
+            return false;
+        };
+        if path == changed || path.starts_with(&changed) {
+            return true;
+        }
+        let changed_canonical = std::fs::canonicalize(&changed).ok();
+        canonical.as_ref().is_some_and(|canon| {
+            canon == &changed
+                || canon.starts_with(&changed)
+                || changed_canonical
+                    .as_ref()
+                    .is_some_and(|c| canon == c || canon.starts_with(c))
+        })
     })
 }

@@ -187,7 +187,7 @@ impl EventLoopWaker {
         let Some(app) = self.app.get() else {
             return;
         };
-        if self.pending.swap(true, Ordering::AcqRel) {
+        if self.pending.swap(true, Ordering::SeqCst) {
             return;
         }
         let Some(event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
@@ -203,7 +203,7 @@ impl EventLoopWaker {
         ) else {
             // Nothing else will clear the flag, so drop it here or the pump is
             // never woken again.
-            self.pending.store(false, Ordering::Release);
+            self.pending.store(false, Ordering::SeqCst);
             error!("unable to create wake-up event");
             return;
         };
@@ -213,10 +213,11 @@ impl EventLoopWaker {
         app.postEvent_atStart(&event, false);
     }
 
-    /// Re-arms the waker. Must be called before the pump waits, not after:
-    /// clearing afterward could erase a wake-up that arrived in between.
-    fn rearm(&self) {
-        self.pending.store(false, Ordering::Release);
+    /// Re-arms the waker. Must be called before checking the incoming channel
+    /// and waiting, not after: clearing afterward could erase a wake-up that
+    /// arrived in between.
+    pub(crate) fn rearm(&self) {
+        self.pending.store(false, Ordering::SeqCst);
     }
 
     /// True for the synthetic event [`Self::wake`] posts.
@@ -356,16 +357,25 @@ impl PlatformCallbacks {
         unsafe { handler.as_mut().get_unchecked_mut() }.ensure_tap_alive()
     }
 
-    /// Returns `true` when at least one event was dispatched this pass.
-    pub fn pump_cocoa_event_loop(&mut self, timeout: f64) -> bool {
-        // Re-armed before the wait, not after it — see [`EventLoopWaker::rearm`].
+    /// Re-arms the event-loop waker before checking the incoming event channel.
+    pub fn rearm_waker(&self) {
         self.events.waker().rearm();
+    }
 
+    /// Returns `true` when at least one event was dispatched this pass.
+    ///
+    /// Caller must call [`Self::rearm_waker`] before checking the incoming event
+    /// channel so no wake-up can be missed between the channel check and wait.
+    pub fn pump_cocoa_event_loop(&mut self, timeout: f64) -> bool {
         autoreleasepool(|_| {
             // Only the *first* dequeue may block. Once something has arrived,
             // the rest of the queue is drained with an already-past deadline so
             // the pass ends as soon as the queue is empty.
-            let mut deadline = NSDate::dateWithTimeIntervalSinceNow(timeout);
+            let mut deadline = if timeout <= 0.0 {
+                NSDate::distantPast()
+            } else {
+                NSDate::dateWithTimeIntervalSinceNow(timeout)
+            };
             let mut dispatched = false;
 
             // nextEventMatchingMask:untilDate:inMode:dequeue:

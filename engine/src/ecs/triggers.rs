@@ -65,6 +65,10 @@ type WindowDefaultsQueries<'w, 's> = ParamSet<
 /// Computes the passthrough keybinding set for the given window/app and
 /// publishes it to the input thread. Called on focus change and config reload.
 fn update_passthrough(window: &Window, app: &Application, config: &Config) {
+    if !config.has_passthrough_rules() {
+        crate::platform::input::set_focused_passthrough(Vec::new());
+        return;
+    }
     let properties = WindowProperties::new(app, window, config);
     crate::platform::input::set_focused_passthrough(properties.passthrough_keys());
 }
@@ -139,6 +143,8 @@ pub(super) fn front_switched_trigger(
         };
 
         debug!("front switching process: {}", process.name());
+        crate::manager::app::set_frontmost_pid_hint(Some(process.pid()));
+        crate::manager::app::set_focused_window_hint(None);
 
         if let Ok(focused_id) = app.focused_window_id().inspect_err(|err| {
             warn!("can not get current focus: {err}");
@@ -1329,10 +1335,10 @@ pub(super) fn apply_window_positions(
         };
 
         let properties = WindowProperties::new(app, window, &ctx.config);
-        ctx.commands.entity(entity).insert((
-            properties.float_reason,
-            super::floating::FloatRecheck::new(),
-        ));
+        let float_reason = properties.classify_float(app, window, &ctx.config);
+        ctx.commands
+            .entity(entity)
+            .insert((float_reason, super::floating::FloatRecheck::new()));
 
         if restored
             || crate::ecs::restore::matches_startup_restore_state(
@@ -1355,7 +1361,7 @@ pub(super) fn apply_window_positions(
             continue;
         }
 
-        if properties.floating() {
+        if float_reason.floating() {
             if let Some(mut strip) = workspaces
                 .iter_mut()
                 .find_map(|(strip, _)| strip.contains(entity).then_some(strip))
@@ -1524,6 +1530,12 @@ pub(super) fn window_resize_verifier(
             expected_size,
             actual_size,
         );
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_insert(super::ConstrainedSize {
+                requested: expected_size,
+                actual: actual_size,
+            });
+        }
         bounds.0 = actual_size;
 
         // we may hitting minimum width constraint on this window or this window isn't resizable.

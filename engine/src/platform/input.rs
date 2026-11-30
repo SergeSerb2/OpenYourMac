@@ -17,6 +17,7 @@ use std::ffi::c_void;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use stdext::function_name;
@@ -41,6 +42,9 @@ static FOCUSED_PASSTHROUGH: LazyLock<ArcSwap<Vec<(u8, Modifiers)>>> =
 /// Replace the passthrough keybinding set that the event tap checks on every
 /// key-down. Called from the ECS thread on focus change and config reload.
 pub fn set_focused_passthrough(keys: Vec<(u8, Modifiers)>) {
+    if keys.is_empty() && FOCUSED_PASSTHROUGH.load().is_empty() {
+        return;
+    }
     FOCUSED_PASSTHROUGH.store(Arc::new(keys));
 }
 
@@ -89,6 +93,27 @@ impl Touch {
         // answers `isEqual:`.
         unsafe { msg_send![&*self.identity, isEqual: &*other.identity] }
     }
+}
+
+/// True while a real title-bar drag reorder is armed or active on the ECS side.
+/// Suppresses 120 Hz `MouseDragged` wake-ups during ordinary text selection or
+/// scrollbar dragging when no title-bar drag is in progress.
+static TITLE_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_title_drag_active(active: bool) {
+    TITLE_DRAG_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+/// Set when an `init.lua` script has subscribed to `mouse_moved` or
+/// `mouse_dragged` events so the event tap still forwards them even when
+/// built-in mouse features are disabled.
+static LUA_MOUSE_MOVED: AtomicBool = AtomicBool::new(false);
+static LUA_MOUSE_DRAGGED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "lua")]
+pub(crate) fn set_lua_mouse_subscriptions(moved: bool, dragged: bool) {
+    LUA_MOUSE_MOVED.store(moved, Ordering::Relaxed);
+    LUA_MOUSE_DRAGGED.store(dragged, Ordering::Relaxed);
 }
 
 /// Keybinds registered by the Lua runtime as `(keycode, modifiers, handler_id)`,
@@ -143,6 +168,9 @@ pub(super) struct InputHandler {
     /// Secondary-Fn also appears on navigation keys; only the Fn key's
     /// flags-changed event can start a physical hold.
     fn_held: bool,
+    /// True after a `MouseMoved` matched `mouse_resize_modifier`, so one
+    /// trailing event still reaches `mouse_resize_trigger` on modifier release.
+    mouse_resize_active: bool,
     // Prevents from being Unpin automatically.
     _pin: PhantomPinned,
 }
@@ -172,6 +200,7 @@ impl InputHandler {
             last_window_scroll: None,
             held_shortcut: None,
             fn_held: false,
+            mouse_resize_active: false,
             _pin: PhantomPinned,
         }
     }
@@ -444,10 +473,28 @@ impl InputHandler {
                 events.send(Event::MouseUp { point, modifiers })
             }
             CGEventType::LeftMouseDragged | CGEventType::RightMouseDragged => {
+                if !TITLE_DRAG_ACTIVE.load(Ordering::Relaxed)
+                    && !LUA_MOUSE_DRAGGED.load(Ordering::Relaxed)
+                {
+                    return false;
+                }
                 let point = CGEvent::location(Some(event));
                 events.send(Event::MouseDragged { point, modifiers })
             }
             CGEventType::MouseMoved => {
+                let resize_match = self
+                    .config
+                    .mouse_resize_modifier()
+                    .is_some_and(|modifier| modifier.matches(modifiers));
+                let needed = self.config.focus_follows_mouse()
+                    || self.config.horizontal_mouse_warp().is_some()
+                    || resize_match
+                    || self.mouse_resize_active
+                    || LUA_MOUSE_MOVED.load(Ordering::Relaxed);
+                self.mouse_resize_active = resize_match;
+                if !needed {
+                    return false;
+                }
                 let point = CGEvent::location(Some(event));
                 events.send(Event::MouseMoved { point, modifiers })
             }

@@ -71,7 +71,8 @@ pub(crate) use triggers::apply_config_side_effects;
 /// * `app` - The Bevy application to register the systems with.
 #[allow(clippy::too_many_lines)]
 pub fn register_systems(app: &mut bevy::app::App) {
-    const CLOSED_WINDOW_CHECK_FREQ: Duration = Duration::from_secs(1);
+    const CLOSED_WINDOW_CHECK_FREQ: Duration = Duration::from_secs(5);
+    const STRAY_TAB_CHECK_FREQ: Duration = Duration::from_secs(2);
     const LOW_POWER_MODE_CHECK: Duration = Duration::from_mins(1);
     const APP_OBSERVABILITY_CHECK_FREQ: Duration = Duration::from_millis(200);
 
@@ -162,7 +163,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
             systems::regroup_stray_native_tabs
                 .run_if(native_tabs_enabled)
                 .run_if(not(resource_exists::<Initializing>))
-                .run_if(on_timer(CLOSED_WINDOW_CHECK_FREQ)),
+                .run_if(on_timer(STRAY_TAB_CHECK_FREQ)),
             systems::auto_discover_unmanaged_focused_windows,
             systems::retry_front_switch,
             systems::update_low_power_state
@@ -268,6 +269,25 @@ pub struct RepositionMarker(pub Origin);
 /// Component representing a request to resize a window.
 #[derive(Component, Debug, Deref, DerefMut)]
 pub struct ResizeMarker(pub Size);
+
+/// Records a size the layout requested that macOS or the application snapped or
+/// clamped to `actual`. Prevents `layout_strip_changed` from endlessly
+/// re-requesting the rejected `requested` size in a ping-pong loop until the
+/// layout genuinely asks for a different size.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConstrainedSize {
+    pub requested: Size,
+    pub actual: Size,
+}
+
+/// Records the most recent size committed to macOS by `commit_window_size`, so
+/// an immediate OS constraint snap (`WindowResized` with no mouse drag) can be
+/// distinguished from a user-initiated resize.
+#[derive(Component, Clone, Copy, Debug)]
+pub(crate) struct LastCommittedSize {
+    pub size: Size,
+    pub at: std::time::Instant,
+}
 
 /// Marker component indicating that windows around the marked entity need to be reshuffled.
 #[derive(Component)]
@@ -890,25 +910,38 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
 struct WindowProperties {
     params: Vec<WindowParams>,
     default_padding: i32,
-    float_reason: crate::manager::FloatReason,
 }
 
 impl WindowProperties {
+    /// Evaluates matching TOML/Lua window rules without performing any
+    /// Accessibility dialog-classification IPC. Call [`Self::classify_float`]
+    /// only when a floating/tiling admission decision is actually needed.
     pub fn new(app: &Application, window: &Window, config: &Config) -> Self {
-        let bundle_id = app.bundle_id().unwrap_or_default();
-        let title = window.title().unwrap_or_default();
-        let params = config.find_window_properties(&title, &bundle_id);
-        let rule = params.iter().find_map(|props| props.floating);
-        let float_reason = crate::manager::classify_float(window, &bundle_id, rule, config);
+        let params = if config.has_window_rules() {
+            let bundle_id = app.bundle_id().unwrap_or_default();
+            let title = window.title().unwrap_or_default();
+            config.find_window_properties(&title, &bundle_id)
+        } else {
+            Vec::new()
+        };
         Self {
             params,
             default_padding: config.default_window_padding(),
-            float_reason,
         }
     }
 
-    pub fn floating(&self) -> bool {
-        self.float_reason.floating()
+    pub fn floating_rule(&self) -> Option<bool> {
+        self.params.iter().find_map(|props| props.floating)
+    }
+
+    pub fn classify_float(
+        &self,
+        app: &Application,
+        window: &Window,
+        config: &Config,
+    ) -> crate::manager::FloatReason {
+        let bundle_id = app.bundle_id().unwrap_or_default();
+        crate::manager::classify_float(window, &bundle_id, self.floating_rule(), config)
     }
 
     pub fn insertion(&self) -> Option<usize> {

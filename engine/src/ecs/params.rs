@@ -9,7 +9,7 @@ use bevy::{
     math::IRect,
 };
 use objc2_core_graphics::CGDirectDisplayID;
-use tracing::warn;
+use tracing::debug;
 
 use super::{ActiveDisplayMarker, FocusFollowsMouse, SkipReshuffle};
 use crate::{
@@ -197,8 +197,8 @@ impl ActiveDisplayMut<'_, '_> {
     }
 }
 
-/// Markers indicating something on screen is still animating; used by the
-/// event pump to decide how long it may sleep.
+/// Markers indicating something on screen is still animating or a short timer
+/// is armed; used by the event pump to decide how long it may sleep.
 #[derive(SystemParam)]
 pub struct FrameActivity<'w, 's> {
     repositioning: Query<'w, 's, (), With<RepositionMarker>>,
@@ -206,20 +206,38 @@ pub struct FrameActivity<'w, 's> {
     scrolling: Query<'w, 's, (), (With<Scrolling>, With<ActiveWorkspaceMarker>)>,
     flash_messages: Query<'w, 's, (), With<FlashMessage>>,
     visuals: Option<Res<'w, super::oym_visual::Visibility>>,
+    initializing: Option<Res<'w, super::Initializing>>,
+    timeouts: Query<'w, 's, (), With<super::Timeout>>,
+    verifying_pos: Query<'w, 's, (), With<super::VerifyWindowPosition>>,
+    float_rechecks: Query<'w, 's, (), With<super::floating::FloatRecheck>>,
+    focused: Query<'w, 's, (), With<FocusedMarker>>,
+    active_strip: Query<'w, 's, &'static LayoutStrip, With<ActiveWorkspaceMarker>>,
 }
 
 impl FrameActivity<'_, '_> {
     /// Returns `true` while any window is being moved, resized or scrolled, or
-    /// a flash message is on screen — i.e. while frames still need drawing.
+    /// a flash message / strip HUD fade is on screen — i.e. while frames still
+    /// need drawing at ~60 Hz.
     pub fn mid_frame(&self) -> bool {
         !self.repositioning.is_empty()
             || !self.resizing.is_empty()
             || !self.scrolling.is_empty()
             || !self.flash_messages.is_empty()
+            || self.initializing.is_some()
             || self
                 .visuals
                 .as_ref()
                 .is_some_and(|visuals| visuals.fading())
+    }
+
+    /// Returns `true` when short-lived timers or recovery checks are pending
+    /// and should not wait out the deep idle sleep window.
+    pub fn has_pending_timers(&self) -> bool {
+        !self.timeouts.is_empty()
+            || !self.verifying_pos.is_empty()
+            || !self.float_rechecks.is_empty()
+            || crate::minimap::has_input()
+            || (self.focused.is_empty() && self.active_strip.iter().any(|strip| !strip.is_empty()))
     }
 }
 
@@ -281,13 +299,18 @@ impl Windows<'_, '_> {
     fn get_all(&self, entity: Entity) -> Option<(&Window, Entity, &ChildOf, Option<&Unmanaged>)> {
         self.all
             .get(entity)
-            .inspect_err(|err| warn!("unable to find window: {err}"))
+            .inspect_err(|err| debug!("unable to find window: {err}"))
             .ok()
     }
 
     pub fn get_managed(&self, entity: Entity) -> Option<(&Window, Entity, Option<&Unmanaged>)> {
         self.get_all(entity)
             .map(|(window, entity, _, unmanaged)| (window, entity, unmanaged))
+    }
+
+    pub fn get_with_parent(&self, entity: Entity) -> Option<(&Window, Entity, Option<&Unmanaged>)> {
+        self.get_all(entity)
+            .map(|(window, _, child_of, unmanaged)| (window, child_of.parent(), unmanaged))
     }
 
     pub fn get(&self, entity: Entity) -> Option<&Window> {
