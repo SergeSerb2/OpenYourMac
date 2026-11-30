@@ -228,6 +228,8 @@ final class StripMonitor: ObservableObject {
     /// `OpenYourMacEngine subscribe --json`, while the map is visible.
     private var events: EngineEventStream?
     private var eventRefresh: DispatchWorkItem?
+    private var refreshInFlight = false
+    private var refreshQueued = false
 
     func configure(engine: EngineController) {
         self.engine = engine
@@ -318,7 +320,9 @@ final class StripMonitor: ObservableObject {
                 while !Task.isCancelled {
                     await self?.refresh()
                     let streaming = self?.events?.isRunning == true
-                    try? await Task.sleep(nanoseconds: streaming ? 5_000_000_000 : 1_200_000_000)
+                    // When the subscribe stream is healthy, real updates arrive
+                    // immediately via events; keep only a slow 30s safety poll.
+                    try? await Task.sleep(nanoseconds: streaming ? 30_000_000_000 : 2_000_000_000)
                 }
             }
         } else if !shouldPoll, let running = task {
@@ -328,6 +332,7 @@ final class StripMonitor: ObservableObject {
             events = nil
             eventRefresh?.cancel()
             eventRefresh = nil
+            refreshQueued = false
             if engine?.state.isRunning != true {
                 layouts = []
                 hasLoaded = false
@@ -343,10 +348,22 @@ final class StripMonitor: ObservableObject {
             Task { await self?.refresh() }
         }
         eventRefresh = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
     }
 
     private func refresh() async {
+        if refreshInFlight {
+            refreshQueued = true
+            return
+        }
+        refreshInFlight = true
+        defer {
+            refreshInFlight = false
+            if refreshQueued {
+                refreshQueued = false
+                scheduleEventRefresh()
+            }
+        }
         var environment = ProcessInfo.processInfo.environment
         environment["NO_COLOR"] = "1"
         let result = await ProcessRunner.run(AppPaths.engineBinary, arguments: ["query", "state", "--json"], timeout: 2, environment: environment)
@@ -354,6 +371,7 @@ final class StripMonitor: ObservableObject {
               let start = result.output.firstIndex(of: "{"),
               let snapshot = try? JSONDecoder().decode(EngineSnapshot.self, from: Data(result.output[start...].utf8))
         else { return }
+        engine?.noteResponsive()
         let next = StripLayout.layouts(from: snapshot)
         if next != layouts { layouts = next }
         hasLoaded = true
