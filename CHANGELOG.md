@@ -6,6 +6,28 @@
 Changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-11-30
+
+### Changed
+
+- Overhauled the window manager event loop with exponential idle backoff,
+  60 Hz animation pacing, zero-wakeup `kqueue` process supervision, and native
+  macOS `FSEvents` config watching instead of periodic polling.
+- Eliminated unnecessary Accessibility (AX), `SkyLight`, and mouse event-tap
+  work at idle and during steady-state window switching, visual refreshes, and
+  `query active` status checks.
+- Reduced background polling in the companion app across the watchdog, live
+  strip monitor, log viewer, Accessibility permission watcher, and Mac Setup
+  checker.
+
+### Fixed
+
+- Fixed high idle CPU usage caused by unpaced Accessibility reposition/resize
+  retry loops, OS-clamped window size ping-ponging, and repeated
+  `AXEnhancedUserInterface` mutations on unsupported apps.
+- Fixed a missing-resource panic if engine startup exits before initial
+  configuration loads.
+
 ## [1.1.0] - 2026-11-02
 
 ### Added
