@@ -306,6 +306,21 @@ impl Config {
             })
     }
 
+    pub fn has_window_rules(&self) -> bool {
+        self.inner()
+            .windows
+            .as_ref()
+            .is_some_and(|windows| !windows.is_empty())
+    }
+
+    pub fn has_passthrough_rules(&self) -> bool {
+        self.inner().windows.as_ref().is_some_and(|windows| {
+            windows
+                .values()
+                .any(|params| !params.passthrough_keys().is_empty())
+        })
+    }
+
     /// Finds window properties for a given `title` and `bundle_id`.
     /// Returns matching rules in ascending rule-name order. The first supplied
     /// property wins, so name specific rules before general fallback rules.

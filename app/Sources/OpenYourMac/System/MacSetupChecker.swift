@@ -77,9 +77,10 @@ final class MacSetupChecker: ObservableObject {
         }
         guard timer == nil else { return }
         refresh()
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
+        timer.tolerance = 0.5
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
@@ -143,15 +144,17 @@ final class MacSetupChecker: ObservableObject {
     // MARK: Checks
 
     func refresh() {
+        Self.synchronizePreferenceDomains()
         let fingers: Int? = config?.handEditedOptions.contains("swipe_gesture_fingers") == true
             ? nil : config?.options.effectiveSwipeGestureFingers ?? 4
         let threeFingerSwipe = swipeSetting(fingers: "Three")
         let fourFingerSwipe = swipeSetting(fingers: "Four")
         let otherManagers = runningWindowManagers()
-        checks = essentialChecks()
+        let next = essentialChecks()
             + trackpadChecks(fingers: fingers, threeFingerSwipe: threeFingerSwipe, fourFingerSwipe: fourFingerSwipe)
             + missionControlChecks(otherManagers: otherManagers)
             + displayChecks()
+        if next != checks { checks = next }
     }
 
     private func essentialChecks() -> [SetupCheck] {
@@ -419,23 +422,41 @@ final class MacSetupChecker: ObservableObject {
 
     // MARK: Preferences
 
+    private static let preferenceDomains = [
+        "com.apple.AppleMultitouchTrackpad",
+        "com.apple.driver.AppleBluetoothMultitouch.trackpad",
+        "com.apple.dock",
+        "com.apple.spaces",
+        "com.apple.WindowManager",
+    ]
+
+    /// Sync each read domain once per refresh pass instead of once per key.
+    private static func synchronizePreferenceDomains() {
+        CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
+        for domain in preferenceDomains {
+            CFPreferencesSynchronize(domain as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        }
+    }
+
     /// Normal domains use current user / any host. Gesture globals use current host.
-    static func preference(_ key: String, domain: String? = nil) -> Any? {
+    static func preference(_ key: String, domain: String? = nil, synchronize: Bool = true) -> Any? {
         let app = domain.map { $0 as CFString } ?? kCFPreferencesAnyApplication
         let host = domain == nil ? kCFPreferencesCurrentHost : kCFPreferencesAnyHost
-        CFPreferencesSynchronize(app, kCFPreferencesCurrentUser, host)
+        if synchronize {
+            CFPreferencesSynchronize(app, kCFPreferencesCurrentUser, host)
+        }
         return CFPreferencesCopyValue(key as CFString, app, kCFPreferencesCurrentUser, host)
     }
 
     private func preferenceBool(_ key: String, in domain: String, fallback: Bool = false) -> Bool {
-        (Self.preference(key, domain: domain) as? NSNumber)?.boolValue ?? fallback
+        (Self.preference(key, domain: domain, synchronize: false) as? NSNumber)?.boolValue ?? fallback
     }
 
     /// A trackpad setting from the built-in and Bluetooth trackpad domains, then the current-host global.
     private func trackpadValues(_ suffix: String, globalKey: String) -> [Int] {
         let domains = ["com.apple.AppleMultitouchTrackpad", "com.apple.driver.AppleBluetoothMultitouch.trackpad"]
-        let domainValues = domains.compactMap { (Self.preference("Trackpad" + suffix, domain: $0) as? NSNumber)?.intValue }
-        let globalValue = (Self.preference("com.apple.trackpad." + globalKey) as? NSNumber)?.intValue
+        let domainValues = domains.compactMap { (Self.preference("Trackpad" + suffix, domain: $0, synchronize: false) as? NSNumber)?.intValue }
+        let globalValue = (Self.preference("com.apple.trackpad." + globalKey, synchronize: false) as? NSNumber)?.intValue
         return domainValues + [globalValue].compactMap { $0 }
     }
 

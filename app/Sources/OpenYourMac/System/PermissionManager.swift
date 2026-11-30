@@ -1,8 +1,9 @@
 import AppKit
 import ApplicationServices
 
-/// Tracks the Accessibility permission. Polls every 5 seconds, and every
-/// second while someone waits for the permission to be granted.
+/// Tracks the Accessibility permission via macOS's distributed Accessibility
+/// notification plus a low-frequency fallback timer (60 s while trusted, 5 s
+/// when untrusted, 1 s while actively waiting for a grant).
 @MainActor
 final class PermissionManager: ObservableObject {
     @Published private(set) var isTrusted = AXIsProcessTrusted()
@@ -10,15 +11,27 @@ final class PermissionManager: ObservableObject {
     /// Callbacks for `waitForGrant`, each run once.
     private var callbacks: [() -> Void] = []
     private var timer: Timer?
+    private var scheduledInterval: TimeInterval = 0
     private var activation: NSObjectProtocol?
+    private var accessibilityObserver: NSObjectProtocol?
 
     init() {
         guard !AppPaths.isSnapshot else { return }
-        schedule(interval: 5)
+        scheduleForCurrentState()
         activation = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
+        }
+        accessibilityObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.accessibility.api"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            // macOS broadcasts this slightly before TCC updates AXIsProcessTrusted.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                MainActor.assumeIsolated { self?.refresh() }
+            }
         }
     }
 
@@ -27,17 +40,22 @@ final class PermissionManager: ObservableObject {
         if let activation {
             NotificationCenter.default.removeObserver(activation)
         }
+        if let accessibilityObserver {
+            DistributedNotificationCenter.default().removeObserver(accessibilityObserver)
+        }
     }
 
     func refresh() {
-        isTrusted = AXIsProcessTrusted()
-        isTranslocated = Self.bundleIsTranslocated
+        let nextTrusted = AXIsProcessTrusted()
+        if nextTrusted != isTrusted { isTrusted = nextTrusted }
+        let nextTranslocated = Self.bundleIsTranslocated
+        if nextTranslocated != isTranslocated { isTranslocated = nextTranslocated }
         if isTrusted, !callbacks.isEmpty {
             let waiting = callbacks
             callbacks = []
-            schedule(interval: 5)
             waiting.forEach { $0() }
         }
+        scheduleForCurrentState()
     }
 
     /// Offscreen snapshots can show the missing-permission states.
@@ -80,16 +98,29 @@ final class PermissionManager: ObservableObject {
             return
         }
         callbacks.append(onGranted)
-        if !AppPaths.isSnapshot {
-            schedule(interval: 1)
+        scheduleForCurrentState()
+    }
+
+    private func scheduleForCurrentState() {
+        guard !AppPaths.isSnapshot else { return }
+        let desired: TimeInterval = if !callbacks.isEmpty {
+            1
+        } else if isTrusted {
+            60
+        } else {
+            5
         }
+        guard scheduledInterval != desired || timer == nil else { return }
+        schedule(interval: desired)
     }
 
     private func schedule(interval: TimeInterval) {
         timer?.invalidate()
+        scheduledInterval = interval
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
+        timer.tolerance = interval >= 60 ? 10 : (interval >= 5 ? 1 : 0.2)
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }

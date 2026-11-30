@@ -11,6 +11,7 @@ use objc2_core_foundation::{CFRetained, CFString, kCFRunLoopCommonModes};
 use std::ffi::c_void;
 use std::pin::Pin;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::thread;
 use stdext::sync::rw_lock::RwLockExt;
@@ -28,6 +29,33 @@ use crate::platform::{
     Pid, ProcessSerialNumber, WinID,
 };
 use crate::util::{AXUIAttributes, AXUIWrapper, MacResult, add_run_loop, remove_run_loop};
+
+/// Current ECS-focused window ID (or `0` when unknown/unfocused), shared
+/// lock-free with `ax-window-resolver` so high-frequency
+/// `kAXFocusedUIElementChangedNotification` echoes for the already-focused
+/// window never wake the main thread.
+static FOCUSED_WINDOW_HINT: AtomicI32 = AtomicI32::new(0);
+/// Current frontmost application PID (or `0` when unknown), shared lock-free
+/// with `AXObserver` callbacks so `kAXFocusedUIElementChangedNotification`
+/// from background apps is dropped before making any cross-process AX IPC.
+static FRONTMOST_PID_HINT: AtomicI32 = AtomicI32::new(0);
+
+unsafe extern "C" {
+    fn CFEqual(cf1: *const c_void, cf2: *const c_void) -> u8;
+}
+
+pub(crate) fn set_focused_window_hint(window_id: Option<WinID>) {
+    FOCUSED_WINDOW_HINT.store(window_id.unwrap_or(0), Ordering::Relaxed);
+}
+
+pub(crate) fn clear_focused_window_hint_if(window_id: WinID) {
+    let _ =
+        FOCUSED_WINDOW_HINT.compare_exchange(window_id, 0, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+pub(crate) fn set_frontmost_pid_hint(pid: Option<Pid>) {
+    FRONTMOST_PID_HINT.store(pid.unwrap_or(0), Ordering::Relaxed);
+}
 
 /// How long any one accessibility call may wait on the app that owns the
 /// element before giving up. See [`ApplicationOS::new`] for why this is set at
@@ -186,6 +214,7 @@ impl Drop for ApplicationOS {
     fn drop(&mut self) {
         self.handler
             .remove_observer(&ObserverType::Application, &self.element, &AX_NOTIFICATIONS);
+        super::windows::forget_enhanced_ui_pid(self.pid);
     }
 }
 
@@ -412,9 +441,10 @@ enum ObserverType {
 /// `ObserverContext` holds the `EventSender` and the `ObserverType`,
 /// which are used within the `AXObserver` callback to dispatch accessibility events.
 /// An application notification whose window is not named yet.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WindowNotification {
-    Focused,
+    FocusedWindow,
+    FocusedUIElement,
     Moved,
     Resized,
     MenuOpened,
@@ -424,8 +454,10 @@ enum WindowNotification {
 impl WindowNotification {
     fn from_name(notification: &str) -> Option<Self> {
         match notification {
-            accessibility_sys::kAXFocusedWindowChangedNotification
-            | accessibility_sys::kAXFocusedUIElementChangedNotification => Some(Self::Focused),
+            accessibility_sys::kAXFocusedWindowChangedNotification => Some(Self::FocusedWindow),
+            accessibility_sys::kAXFocusedUIElementChangedNotification => {
+                Some(Self::FocusedUIElement)
+            }
             accessibility_sys::kAXWindowMovedNotification => Some(Self::Moved),
             accessibility_sys::kAXWindowResizedNotification => Some(Self::Resized),
             accessibility_sys::kAXMenuOpenedNotification => Some(Self::MenuOpened),
@@ -434,9 +466,13 @@ impl WindowNotification {
         }
     }
 
+    fn is_coalescible(self) -> bool {
+        matches!(self, Self::FocusedUIElement | Self::Moved | Self::Resized)
+    }
+
     fn into_event(self, window_id: WinID) -> Event {
         match self {
-            Self::Focused => Event::WindowFocused { window_id },
+            Self::FocusedWindow | Self::FocusedUIElement => Event::WindowFocused { window_id },
             Self::Moved => Event::WindowMoved { window_id },
             Self::Resized => Event::WindowResized { window_id },
             Self::MenuOpened => Event::MenuOpened { window_id },
@@ -446,6 +482,7 @@ impl WindowNotification {
 }
 
 pub(crate) struct PendingNotification {
+    pid: Pid,
     kind: WindowNotification,
     element: CFRetained<AXUIWrapper>,
 }
@@ -467,16 +504,75 @@ pub(crate) struct WindowResolver {
 
 impl WindowResolver {
     pub(crate) fn new(events: EventSender) -> Self {
+        const RESOLVER_BATCH_CAP: usize = 64;
+
         let (tx, rx) = crossbeam_channel::unbounded::<PendingNotification>();
         thread::Builder::new()
             .name("ax-window-resolver".into())
             .spawn(move || {
-                for pending in rx {
-                    match ax_window_id(pending.element.as_ptr()) {
-                        Ok(window_id) => {
-                            _ = events.send(pending.kind.into_event(window_id));
+                let mut batch: Vec<PendingNotification> = Vec::with_capacity(16);
+                while let Ok(first) = rx.recv() {
+                    batch.clear();
+                    batch.push(first);
+                    while batch.len() < RESOLVER_BATCH_CAP {
+                        let Ok(next) = rx.try_recv() else {
+                            break;
+                        };
+                        batch.push(next);
+                    }
+
+                    // Coalesce bursty notifications in the queued batch before
+                    // making any cross-process AX IPC:
+                    // - `FocusedUIElement`: per app (`pid`), superseded by a later
+                    //   `FocusedUIElement` or `FocusedWindow` from the same app.
+                    // - `Moved` / `Resized`: strictly per AX element (`CFEqual`),
+                    //   so multi-window updates for the same app never drop sibling
+                    //   windows' notifications.
+                    for idx in 0..batch.len() {
+                        let pending = &batch[idx];
+                        if pending.kind == WindowNotification::FocusedUIElement {
+                            let frontmost = FRONTMOST_PID_HINT.load(Ordering::Relaxed);
+                            if frontmost != 0 && pending.pid != frontmost {
+                                continue;
+                            }
                         }
-                        Err(err) => debug!("naming window for {:?}: {err}", pending.kind),
+                        if pending.kind.is_coalescible()
+                            && batch[idx + 1..].iter().any(|later| {
+                                if later.pid != pending.pid {
+                                    return false;
+                                }
+                                match pending.kind {
+                                    WindowNotification::FocusedUIElement => matches!(
+                                        later.kind,
+                                        WindowNotification::FocusedUIElement
+                                            | WindowNotification::FocusedWindow
+                                    ),
+                                    WindowNotification::Moved | WindowNotification::Resized => {
+                                        later.kind == pending.kind
+                                            && unsafe {
+                                                CFEqual(
+                                                    pending.element.as_ptr::<c_void>().cast_const(),
+                                                    later.element.as_ptr::<c_void>().cast_const(),
+                                                ) != 0
+                                            }
+                                    }
+                                    _ => false,
+                                }
+                            })
+                        {
+                            continue;
+                        }
+                        match ax_window_id(pending.element.as_ptr()) {
+                            Ok(window_id) => {
+                                if pending.kind == WindowNotification::FocusedUIElement
+                                    && FOCUSED_WINDOW_HINT.load(Ordering::Relaxed) == window_id
+                                {
+                                    continue;
+                                }
+                                _ = events.send(pending.kind.into_event(window_id));
+                            }
+                            Err(err) => debug!("naming window for {:?}: {err}", pending.kind),
+                        }
                     }
                 }
             })
@@ -490,6 +586,7 @@ impl WindowResolver {
 }
 
 struct ObserverContext {
+    pid: Pid,
     events: EventSender,
     resolver: Sender<PendingNotification>,
     which: ObserverType,
@@ -534,13 +631,25 @@ impl ObserverContext {
             error!("unhandled application notification: {notification:?}");
             return;
         };
+        // Drop background apps' UI-element focus chatter immediately, before
+        // retaining the element or crossing into `ax-window-resolver`.
+        if kind == WindowNotification::FocusedUIElement {
+            let frontmost = FRONTMOST_PID_HINT.load(Ordering::Relaxed);
+            if frontmost != 0 && self.pid != frontmost {
+                return;
+            }
+        }
         let Ok(element) = AXUIWrapper::retain(element).inspect_err(|err| {
             error!("invalid element {element:?}: {err}");
         }) else {
             return;
         };
 
-        _ = self.resolver.send(PendingNotification { kind, element });
+        _ = self.resolver.send(PendingNotification {
+            pid: self.pid,
+            kind,
+            element,
+        });
     }
 
     /// Notifies the event sender about a window-level accessibility event.
@@ -578,6 +687,7 @@ impl ObserverContext {
 /// `AxObserverHandler` manages the lifecycle of an `AXObserver`,
 /// including its creation, registration of notifications, and removal from the run loop.
 struct AxObserverHandler {
+    pid: Pid,
     observer: CFRetained<AXUIWrapper>,
     events: EventSender,
     resolver: Sender<PendingNotification>,
@@ -619,6 +729,7 @@ impl AxObserverHandler {
 
         unsafe { add_run_loop(&observer, kCFRunLoopCommonModes)? };
         Ok(Self {
+            pid,
             observer,
             events,
             resolver,
@@ -760,6 +871,7 @@ impl AxObserverHandler {
             return context;
         }
         self.contexts.force_write().push(Box::pin(ObserverContext {
+            pid: self.pid,
             events: self.events.clone(),
             resolver: self.resolver.clone(),
             which,
@@ -788,6 +900,7 @@ mod tests {
         let (events, _receiver) = EventSender::new();
         let (resolver, _rx) = crossbeam_channel::unbounded();
         let handler = ManuallyDrop::new(AxObserverHandler {
+            pid: 1,
             observer,
             events,
             resolver,

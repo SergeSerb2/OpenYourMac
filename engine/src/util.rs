@@ -345,14 +345,34 @@ pub fn exe_path() -> Option<PathBuf> {
 }
 
 pub fn symlink_target(path: &Path) -> Option<PathBuf> {
-    if let Ok(metadata) = std::fs::symlink_metadata(path)
-        && metadata.file_type().is_symlink()
-        && let Ok(target) = std::fs::canonicalize(path)
-    {
-        Some(target)
-    } else {
-        None
+    let target = std::fs::read_link(path).ok()?;
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Some(canonical);
     }
+    let joined = if target.is_absolute() {
+        target
+    } else if let Some(parent) = path.parent() {
+        parent.join(target)
+    } else {
+        target
+    };
+    let abs = std::path::absolute(&joined).unwrap_or(joined);
+    let mut missing = Vec::new();
+    let mut cursor = abs.as_path();
+    while let Some(name) = cursor.file_name() {
+        if let Ok(mut resolved) = std::fs::canonicalize(cursor) {
+            for part in missing.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        missing.push(name);
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+    Some(abs)
 }
 
 pub trait MacResult {

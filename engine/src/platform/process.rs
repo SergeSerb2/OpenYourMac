@@ -172,6 +172,8 @@ unsafe extern "C" {
     /// # Original signature
     /// GetNextProcess(ProcessSerialNumber * pPSN)
     fn GetNextProcess(psn: *mut ProcessSerialNumber) -> OSStatus;
+
+    fn GetProcessPID(psn: *const ProcessSerialNumber, pid: *mut crate::platform::Pid) -> OSStatus;
 }
 
 /*
@@ -434,6 +436,12 @@ impl ProcessHandler {
             }),
             ProcessEventApp::Terminated => self.events.send(Event::ApplicationTerminated { psn }),
             ProcessEventApp::FrontSwitched => {
+                let mut pid: crate::platform::Pid = 0;
+                let status = unsafe { GetProcessPID(&raw const psn, &raw mut pid) };
+                crate::manager::app::set_frontmost_pid_hint(
+                    (status == 0 && pid > 0).then_some(pid),
+                );
+                crate::manager::app::set_focused_window_hint(None);
                 self.events.send(Event::ApplicationFrontSwitched { psn })
             }
             _ => {

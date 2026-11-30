@@ -119,6 +119,7 @@ impl Plugin for FocusEventsPlugin {
         app.add_observer(dim_remove_window_trigger)
             .add_observer(dim_window_trigger)
             .add_observer(maintain_focus_singleton)
+            .add_observer(clear_focused_hint_on_remove)
             .add_observer(maintain_verify_focus_singleton)
             .add_observer(virtual_strip_activated)
             .add_observer(stray_focus_observer)
@@ -136,17 +137,16 @@ pub(super) struct FocusWindow {
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn maintain_focus_singleton(
     trigger: On<Add, FocusedMarker>,
-    windows: Query<(Entity, Has<FocusedMarker>), With<Window>>,
+    windows: Query<(Entity, &Window, Has<FocusedMarker>)>,
     mut config: GlobalState,
     mut commands: Commands,
 ) {
     let focused_entity = trigger.event().entity;
 
-    for (entity, focused) in windows {
-        if focused
-            && entity != focused_entity
-            && let Ok(mut entity_commands) = commands.get_entity(entity)
-        {
+    for (entity, window, focused) in windows {
+        if entity == focused_entity {
+            crate::manager::app::set_focused_window_hint(Some(window.id()));
+        } else if focused && let Ok(mut entity_commands) = commands.get_entity(entity) {
             debug!("window {entity} lost focus.");
             entity_commands.try_remove::<FocusedMarker>();
         }
@@ -158,6 +158,12 @@ fn maintain_focus_singleton(
         config.set_skip_reshuffle(false);
     }
     config.set_ffm_flag(None);
+}
+
+fn clear_focused_hint_on_remove(trigger: On<Remove, FocusedMarker>, windows: Query<&Window>) {
+    if let Ok(window) = windows.get(trigger.event().entity) {
+        crate::manager::app::clear_focused_window_hint_if(window.id());
+    }
 }
 
 /// Whether two windows are members of one native tab group: the app shows one

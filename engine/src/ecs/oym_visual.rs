@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 pub struct StripIndicatorRequest;
 
 #[derive(Default, Resource)]
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct Visibility {
     last_activity: Option<Instant>,
     dirty: bool,
@@ -29,11 +30,20 @@ pub(super) struct Visibility {
     geometry: Option<Geometry>,
     interactive: bool,
     active_tabs: std::collections::HashMap<Entity, Entity>,
+    panels_hidden: bool,
+    has_aux_panels: bool,
+    has_tab_titles: bool,
+    occlusion_dirty: bool,
+    last_occlusion_refresh: Option<Instant>,
 }
 impl Visibility {
     pub(super) fn fading(&self) -> bool {
         self.last_activity
             .is_some_and(|last| last.elapsed() < Duration::from_millis(1100))
+    }
+
+    pub(super) fn occlusion_pending(&self) -> bool {
+        self.occlusion_dirty && minimap::has_hits()
     }
 }
 struct MapDrag {
@@ -80,10 +90,7 @@ impl Plugin for OpenYourMacVisualPlugin {
             )
             .add_systems(
                 PostUpdate,
-                minimap::refresh_occlusion
-                    .run_if(bevy::time::common_conditions::on_timer(
-                        Duration::from_millis(100),
-                    ))
+                refresh_occlusion_if_needed
                     .run_if(minimap::has_hits)
                     .after(update_visuals),
             )
@@ -184,6 +191,27 @@ fn show_strip(_: On<StripIndicatorRequest>, mut visibility: ResMut<Visibility>) 
     visibility.last_activity = Some(Instant::now());
     visibility.dirty = true;
 }
+fn refresh_occlusion_if_needed(mut visibility: ResMut<Visibility>) {
+    const ACTIVE_THROTTLE: Duration = Duration::from_millis(150);
+    const IDLE_FALLBACK: Duration = Duration::from_secs(2);
+
+    let active = visibility.occlusion_dirty || minimap::HELD.load(Ordering::Relaxed);
+    let interval = if active {
+        ACTIVE_THROTTLE
+    } else {
+        IDLE_FALLBACK
+    };
+    if visibility
+        .last_occlusion_refresh
+        .is_some_and(|last| last.elapsed() < interval)
+    {
+        return;
+    }
+    visibility.occlusion_dirty = false;
+    visibility.last_occlusion_refresh = Some(Instant::now());
+    minimap::refresh_occlusion();
+}
+
 fn visual_commands(
     mut events: MessageReader<WMEvent>,
     mut commands: Commands,
@@ -214,9 +242,14 @@ fn visual_commands(
                 visibility.last_activity = None;
                 minimap::cancel_input();
                 visibility.dirty = true;
+                visibility.occlusion_dirty = true;
             }
-            WMEvent::WindowTitleChanged { .. }
-            | WMEvent::DisplayAdded { .. }
+            WMEvent::WindowTitleChanged { .. } => {
+                if visibility.has_tab_titles {
+                    visibility.dirty = true;
+                }
+            }
+            WMEvent::DisplayAdded { .. }
             | WMEvent::DisplayMoved { .. }
             | WMEvent::DisplayResized { .. }
             | WMEvent::DisplayConfigured { .. }
@@ -225,7 +258,10 @@ fn visual_commands(
             | WMEvent::MenuBarHiddenChanged { .. }
             | WMEvent::ThemeChanged
             | WMEvent::WindowDestroyed { .. }
-            | WMEvent::MissionControlExit => visibility.dirty = true,
+            | WMEvent::MissionControlExit => {
+                visibility.dirty = true;
+                visibility.occlusion_dirty = true;
+            }
             // Only navigation the user does starts the minimap: window
             // commands (keys, CLI, menu), modifier-scroll steps, and swipes
             // with the configured finger count. Focus changes and resizes
@@ -239,15 +275,23 @@ fn visual_commands(
                     visibility.last_activity = Some(Instant::now());
                 }
                 visibility.dirty = true;
+                visibility.occlusion_dirty = true;
             }
             WMEvent::Swipe { fingers, .. } => {
                 if config.minimap() && config.swipe_gesture_fingers() == Some(*fingers) {
                     visibility.last_activity = Some(Instant::now());
                 }
                 visibility.dirty = true;
+                visibility.occlusion_dirty = true;
             }
-            WMEvent::WindowFocused { .. } | WMEvent::WindowResized { .. } => {
-                visibility.dirty = true;
+            WMEvent::WindowFocused { .. }
+            | WMEvent::WindowResized { .. }
+            | WMEvent::WindowMoved { .. }
+            | WMEvent::WindowCreated { .. } => {
+                visibility.occlusion_dirty = true;
+                if !visibility.panels_hidden || visibility.has_aux_panels || visibility.fading() {
+                    visibility.dirty = true;
+                }
             }
             _ => {}
         }
@@ -493,6 +537,9 @@ fn update_visuals(
         visibility.drag = None;
         visibility.last_activity = None;
         visibility.interactive = false;
+        visibility.panels_hidden = true;
+        visibility.has_aux_panels = false;
+        visibility.has_tab_titles = false;
         visibility.targets.clear();
         visibility.dirty = false;
         return;
@@ -503,6 +550,9 @@ fn update_visuals(
         visibility.drag = None;
         visibility.last_activity = None;
         visibility.interactive = false;
+        visibility.panels_hidden = true;
+        visibility.has_aux_panels = false;
+        visibility.has_tab_titles = false;
         visibility.targets.clear();
         visibility.dirty = false;
         return;
@@ -513,6 +563,9 @@ fn update_visuals(
         visibility.drag = None;
         visibility.last_activity = None;
         visibility.interactive = false;
+        visibility.panels_hidden = true;
+        visibility.has_aux_panels = false;
+        visibility.has_tab_titles = false;
         visibility.targets.clear();
         visibility.dirty = false;
         return;
@@ -564,12 +617,40 @@ fn update_visuals(
             } else {
                 panel.hide();
                 visibility.last_activity = None;
+                visibility.panels_hidden = !visibility.has_aux_panels;
             }
         }
         return;
     }
     visibility.interactive = held;
     visibility.dirty = false;
+
+    // Fast path when the HUD is hidden and no strip has pins or custom tabbed
+    // columns: skip `CGDisplayBounds`, `MapModel` building, and per-display
+    // `active_display_space` IPC completely.
+    let has_pin_candidates = config.pin_indicator() && !pins.is_empty();
+    let has_tab_candidates = selected.iter().any(|(_, visible_strip, _)| {
+        visible_strip.columns().any(|column| {
+            column
+                .top()
+                .is_some_and(|e| visible_strip.is_tabbed_display(e))
+        })
+    });
+    if !showing && !has_pin_candidates && !has_tab_candidates {
+        if !visibility.panels_hidden {
+            panels.hide_from(0);
+            visibility.panels_hidden = true;
+        }
+        if minimap::has_hits() {
+            minimap::set_hits(Vec::new());
+        }
+        visibility.last_activity = None;
+        visibility.has_aux_panels = false;
+        visibility.has_tab_titles = false;
+        visibility.targets.clear();
+        return;
+    }
+
     let usable = display.actual_display_bounds(dock, &config);
     let screen_height =
         objc2_core_graphics::CGDisplayBounds(objc2_core_graphics::CGMainDisplayID())
@@ -720,6 +801,9 @@ fn update_visuals(
         .active_tabs
         .retain(|key, _| column_keys.contains(key));
     panels.hide_from(panel_index);
+    visibility.has_aux_panels = panel_index > 1;
+    visibility.has_tab_titles = style.titles && has_tab_candidates && panel_index > 1;
+    visibility.panels_hidden = (!showing || columns.is_empty()) && panel_index <= 1;
     minimap::set_hits(hits);
 }
 

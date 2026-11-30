@@ -1172,6 +1172,7 @@ fn stack_item_has_changed_window(item: &StackItem, changed_entities: &EntityHash
 
 /// Watches for changes to `LayoutStrip` (i.e. a window added or window order changed) and
 /// re-calculates the logical positions of all the windows in the layout strip.
+#[allow(clippy::too_many_arguments)]
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(super) fn layout_strip_changed(
     changed_strips: Populated<
@@ -1185,6 +1186,7 @@ pub(super) fn layout_strip_changed(
     >,
     mut windows: WindowFrames,
     kept: Query<&super::oym_layout::KeptHeight, Without<super::Unmanaged>>,
+    constrained: Query<&super::ConstrainedSize>,
     paddings: Query<&Window>,
     displays: DisplayViewports,
     config: Res<Config>,
@@ -1206,13 +1208,13 @@ pub(super) fn layout_strip_changed(
             displays
                 .get(child_of.parent())
                 .map(|(display, dock)| {
-                    let height = display.actual_display_bounds(dock, config).height();
                     let full = display.actual_display_bounds(dock, config);
+                    let height = full.height();
                     let pins = layout_strip.pin_geometry(full, &get_window_frame);
-                    let force_position = pins.left_width > 0
-                        || pins.right_width > 0
-                        || old_pins.is_some_and(|p| p.left_width > 0 || p.right_width > 0);
-                    commands.entity(strip_entity).insert(pins);
+                    let force_position = old_pins.copied() != Some(pins);
+                    if force_position {
+                        commands.entity(strip_entity).insert(pins);
+                    }
                     layout_strip
                         .relative_positions(height, &get_window_frame)
                         .map(move |(entity, mut frame)| {
@@ -1255,7 +1257,24 @@ pub(super) fn layout_strip_changed(
                 layout_position.0 = frame.min;
             }
             if bounds.0 != frame.size() {
-                bounds.0 = frame.size();
+                let suppressed = if let Ok(constraint) = constrained.get(entity) {
+                    if constraint.is_fresh()
+                        && constraint.requested == frame.size()
+                        && bounds.0 == constraint.actual
+                    {
+                        true
+                    } else {
+                        if let Ok(mut cmd) = commands.get_entity(entity) {
+                            cmd.try_remove::<super::ConstrainedSize>();
+                        }
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !suppressed {
+                    bounds.0 = frame.size();
+                }
             }
         }
     }

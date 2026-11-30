@@ -82,6 +82,9 @@ final class EngineController: ObservableObject {
     private var restartCompletion: ((EngineState) -> Void)?
     private var mainWindowVisible = false
     private var logStamp: (size: UInt64, modified: Date)?
+    /// Last time any engine query/command succeeded, so the watchdog can skip
+    /// redundant `query active` subprocesses when the engine just answered.
+    private var lastEngineResponseAt = Date.distantPast
 
     // MARK: Tuning
 
@@ -99,8 +102,11 @@ final class EngineController: ObservableObject {
     private static let startupFailureWindow: TimeInterval = 10
     private static let recentLogLines = 40
     private static let launchMarker = "=== Window manager started "
-    private static let watchdogInterval: UInt64 = 10_000_000_000
-    private static let watchdogMisses = 3
+    private static let watchdogInterval: UInt64 = 30_000_000_000
+    private static let watchdogSkipWindow: TimeInterval = 25
+    private static let watchdogMisses = 2
+    private static let visibleLogPollInterval: TimeInterval = 2
+    private static let hiddenLogTrimInterval: TimeInterval = 300
 
     init() {}
 
@@ -293,14 +299,24 @@ final class EngineController: ObservableObject {
         preferences?.detailedLogging = config?.options.detailedLogging ?? on
     }
 
+    /// Records that another client (such as `StripMonitor`) received a valid
+    /// response from the running engine, allowing the watchdog to skip a
+    /// redundant probe during this interval.
+    func noteResponsive() {
+        lastEngineResponseAt = Date()
+    }
+
     // MARK: Supervision
 
     private func tick() {
-        refreshLog()
         if state == .starting, let child = process, child.isRunning, Date().timeIntervalSince(startedAt) >= Self.startupGracePeriod {
             transition(.running)
         }
-        trimLog()
+        if mainWindowVisible {
+            refreshLog(trimIfNeeded: true)
+        } else {
+            trimLog()
+        }
     }
 
     private func didExit(_ child: Process) {
@@ -386,6 +402,7 @@ final class EngineController: ObservableObject {
     private func transition(_ next: EngineState) {
         let changed = state != next
         state = next
+        if next == .starting { lastEngineResponseAt = .distantPast }
         if next == .running { startWatchdog() } else if next != .starting { stopWatchdog() }
         switch next {
         case .running, .failed: finishRestart(with: next)
@@ -417,6 +434,13 @@ final class EngineController: ObservableObject {
                 try? await Task.sleep(nanoseconds: Self.watchdogInterval)
                 guard !Task.isCancelled, let self, self.process === child, child?.isRunning == true,
                       self.state == .running else { return }
+                // If another live query (e.g. StripMonitor) already received a
+                // response from this engine instance recently, skip spawning a
+                // redundant `query active` subprocess.
+                if armed, Date().timeIntervalSince(self.lastEngineResponseAt) < Self.watchdogSkipWindow {
+                    misses = 0
+                    continue
+                }
                 let answered = await self.engineAnswers()
                 // The user may have stopped or restarted the engine meanwhile.
                 guard !Task.isCancelled, let child, self.process === child, child.isRunning,
@@ -424,6 +448,7 @@ final class EngineController: ObservableObject {
                 if answered {
                     armed = true
                     misses = 0
+                    self.lastEngineResponseAt = Date()
                     continue
                 }
                 guard armed else { continue }
@@ -465,14 +490,19 @@ final class EngineController: ObservableObject {
     func setMainWindowVisible(_ visible: Bool) {
         guard mainWindowVisible != visible else { return }
         mainWindowVisible = visible
+        if visible {
+            refreshLog(trimIfNeeded: false)
+        }
         if process != nil { scheduleLogTimer() }
     }
 
     private func scheduleLogTimer() {
         stopLogTimer()
-        let timer = Timer(timeInterval: mainWindowVisible ? 1 : 5, repeats: true) { [weak self] _ in
+        let interval = mainWindowVisible ? Self.visibleLogPollInterval : Self.hiddenLogTrimInterval
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
+        timer.tolerance = mainWindowVisible ? 0.5 : 30
         RunLoop.main.add(timer, forMode: .common)
         logTimer = timer
     }
@@ -518,22 +548,35 @@ final class EngineController: ObservableObject {
             .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty && !$0.hasPrefix("[OpenYourMac]") && !$0.contains("] [detail] ") }
     }
 
-    private func refreshLog() {
+    private func refreshLog(trimIfNeeded: Bool = false) {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: AppPaths.engineLog.path),
               let size = attributes[.size] as? NSNumber,
               let modified = attributes[.modificationDate] as? Date else { return }
-        let stamp = (size.uint64Value, modified)
-        if let logStamp, logStamp == stamp { return }
-        logStamp = stamp
-        let lines = logTail().components(separatedBy: .newlines).filter { !$0.isEmpty }
-        let recent = Array(lines.suffix(Self.recentLogLines))
-        if recent != recentLog { recentLog = recent }
+        let fileSize = size.uint64Value
+        let stamp = (fileSize, modified)
+        let unchanged = logStamp.map { $0 == stamp } ?? false
+        if !unchanged {
+            logStamp = stamp
+            let lines = logTail().components(separatedBy: .newlines).filter { !$0.isEmpty }
+            let recent = Array(lines.suffix(Self.recentLogLines))
+            if recent != recentLog { recentLog = recent }
+        }
+        if trimIfNeeded, fileSize > UInt64(Self.logTrimThreshold) {
+            trimLog(knownSize: fileSize)
+        }
     }
 
     /// Cuts a log over 5 MB down to its last 1 MB, starting at a line boundary.
-    private func trimLog() {
-        guard let size = try? FileManager.default.attributesOfItem(atPath: AppPaths.engineLog.path)[.size] as? NSNumber,
-              size.intValue > Self.logTrimThreshold,
+    private func trimLog(knownSize: UInt64? = nil) {
+        let currentSize: UInt64
+        if let knownSize {
+            currentSize = knownSize
+        } else if let size = try? FileManager.default.attributesOfItem(atPath: AppPaths.engineLog.path)[.size] as? NSNumber {
+            currentSize = size.uint64Value
+        } else {
+            return
+        }
+        guard currentSize > UInt64(Self.logTrimThreshold),
               let handle = try? FileHandle(forUpdating: AppPaths.engineLog)
         else { return }
         defer { try? handle.close() }

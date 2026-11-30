@@ -267,6 +267,7 @@ pub(super) fn drag_reorder(
             _ => {}
         }
     }
+    crate::platform::input::set_title_drag_active(state.drag.is_some());
 }
 
 pub(super) fn expire_drag_markers(
@@ -296,6 +297,7 @@ pub(super) fn expire_drag_markers(
             commands.reshuffle_around(entity);
         }
     }
+    crate::platform::input::set_title_drag_active(state.drag.is_some());
 }
 
 /// A skipped layout change must be reconsidered after the press ends, even if
